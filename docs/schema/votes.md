@@ -51,11 +51,16 @@ on `VoteByName` or `VoteByProdAddress`:
 2. The repository tries `ProjectRepository.GetIDFromVotingID(id)` first;
    if it misses, falls back to
    `ProjectPhaseRepository.GetProjectAndPhaseIDFromVotingID(id)`.
-3. For `VoteByName`, the voter is the pillar owner resolved from the
-   `name` input through the cached pillar map. For `VoteByProdAddress`,
-   the voter is the paired send block's address directly.
+3. The voter is always the pillar's owner address. `VoteByName` resolves it
+   from the `name` input; `VoteByProdAddress` resolves it from the sender,
+   which is the pillar's producer address. If the pillar is unknown, the vote
+   is stored under its sender with a warning.
 4. `VoteRepository.InsertBatch` upserts on `(voter_address, voting_id)`,
    replacing the prior vote.
+
+Projects and phases arrive with the 5-minute cached-data refresh, so a vote
+cast right after a proposal is created is stored with an empty `project_id`.
+`VoteRepository.LinkUnresolved` fills it in after each refresh.
 
 ## Read patterns
 
@@ -74,7 +79,8 @@ on `VoteByName` or `VoteByProdAddress`:
 - A pillar can have at most one row per `voting_id` (enforced by the
   unique constraint). The re-vote behavior is overwrite, not append; if
   you need vote history, walk `account_blocks WHERE method LIKE
-  'VoteBy%' AND address = $1` directly.
+  'VoteBy%' AND address = $1` directly. `VoteByProdAddress` calls are sent by
+  the producer address, not the owner.
 - `vote` values 0/1/2 are unsigned in spirit; SMALLINT accepts a wider
   range but the contract only emits those three.
 - Pre-migration-006 duplicates were collapsed by the migration. Any

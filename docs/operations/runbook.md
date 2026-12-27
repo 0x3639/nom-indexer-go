@@ -71,31 +71,36 @@ See [`backfill.md`](backfill.md).
 
 ## 4. Rewards missing or wrong
 
-**Symptom:** `reward_transactions` empty or only has liquidity rewards.
+**Symptom:** `reward_transactions` is empty, or only has liquidity rewards, or
+contains refunds.
 
 ```bash
 # 1. Check current state.
 docker exec nom-indexer-postgres psql -U postgres -d nom_indexer \
   -c "SELECT reward_type, COUNT(*) FROM reward_transactions GROUP BY reward_type;"
 
-# 2. If empty or pre-fix, run the backfill.
+# 2. Stop the indexer and rebuild both reward tables from account_blocks.
+docker compose stop indexer
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./scripts/backfill-rewards 2>&1 | tee rewards.log
+docker compose start indexer
 ```
 
-The script is idempotent — re-running is safe.
+The script replaces both tables in one transaction. Running it again is safe.
 
 ## 5. Vote counts wrong
 
 **Symptom:** A pillar's votes look stale or wrong.
 
 ```bash
-# Re-decode votes from account_blocks using the known-good SDK.
+# Rebuild votes from account_blocks.
+docker compose stop indexer
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./scripts/repair-votes 2>&1 | tee votes.log
+docker compose start indexer
 ```
 
-The script drops + re-inserts; takes a few minutes on a busy DB.
+The script replaces the whole table; it takes a few minutes on a busy DB.
 
 ## 6. Bridge sync failing
 

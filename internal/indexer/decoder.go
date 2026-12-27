@@ -54,6 +54,10 @@ func (i *Indexer) tryDecodeTxData(block *rpcapi.AccountBlock) *models.TxData {
 		contractAbi = embedded.Bridge
 	case models.HtlcAddress:
 		contractAbi = embedded.Htlc
+	case models.PtlcAddress:
+		contractAbi = ptlcABI
+	case models.SporkAddress:
+		contractAbi = embedded.Spork
 	default:
 		return nil
 	}
@@ -63,6 +67,9 @@ func (i *Indexer) tryDecodeTxData(block *rpcapi.AccountBlock) *models.TxData {
 	}
 
 	txData = i.tryDecodeFromAbi(block.Data, contractAbi)
+	if txData == nil && toAddress == models.PlasmaAddress {
+		txData = i.tryDecodeFromAbi(block.Data, dynamicPlasmaABI)
+	}
 	if txData == nil || txData.Method == "" {
 		i.logger.Debug("unable to decode transaction data",
 			zap.String("hash", block.Hash.String()),

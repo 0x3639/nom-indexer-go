@@ -52,11 +52,10 @@ UPDATE SET amount = existing + EXCLUDED`. Called from
 ## Gotchas
 
 - **Additive updates are not idempotent outside the original transaction.**
-  Re-running historical processing without first removing the contributing
-  reward_transactions rows will double-count. The
-  [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
-  script uses `ON CONFLICT (hash) DO NOTHING` on the event table first and
-  only updates this table on a successful insert, to avoid that.
+  Re-running historical processing would double-count. To repair this table,
+  run
+  [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards),
+  which replaces it with the sums of `reward_transactions`.
 - See [`docs/schema/conventions.md`](conventions.md#batch-writes-and-idempotency).
 - `RewardTypeDelegation` (2) was historically empty until migration 011's
   reward classification fix; rows with type 2 should now reflect delegate

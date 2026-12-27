@@ -4,38 +4,43 @@ title: Rewards classification and aggregation
 
 # Rewards classification and aggregation
 
-Reward indexing is the most subtle piece of the per-block pipeline. It
-has its own subsystem because the BlockType-based detection bug history
-made it the most fragile area of the indexer.
+Reward indexing is the most subtle piece of the per-block pipeline, because
+no block says "this is a reward". The indexer has to follow the chain of calls
+that produced a payment.
+
+## How a reward is paid
+
+Reward contracts never send ZNN or QSR to a claimant themselves. A claim
+creates this chain:
+
+1. The user sends `CollectReward` to the pillar, sentinel, stake or liquidity
+   contract.
+2. That contract receives it and, as a descendant block, sends `Token.Mint` to
+   the token contract.
+3. The token contract receives the `Mint` and, as a descendant block, sends the
+   minted tokens to the user.
+4. The user receives them.
+
+A **direct** send from a reward contract to a user is something else: the
+user's own funds coming back (a cancelled stake, a QSR withdrawal, a refused
+registration). It is not a reward and is not recorded as one.
 
 ## Detection
 
 In `processAccountBlocks`
 ([`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go)),
-after a block is inserted, two checks run:
+every `UserReceive` block (type 3) with a paired send is checked:
 
-```go
-if block.PairedAccountBlock != nil && block.BlockType == utils.BlockTypeUserReceive {
-    if block.PairedAccountBlock.Address == LiquidityTreasuryAddress {
-        i.indexLiquidityReward(batch, block, m)
-    } else if block.PairedAccountBlock.BlockType == utils.BlockTypeContractSend &&
-              block.ToAddress == EmptyAddress &&
-              block.TokenStandard == EmptyTokenStandard {
-        i.indexReceivedReward(ctx, batch, block, m)
-    }
-}
-```
+- If the send came from `LiquidityTreasuryAddress`, `indexLiquidityReward`
+  records it.
+- Otherwise `indexReceivedReward` records it if the send came from the token
+  contract, pays ZNN or QSR, and `AccountBlockRepository.GetRewardSource` can
+  walk the chain above back to a `CollectReward` call. The reward contract it
+  finds becomes `source_address`.
 
-Translation: the block we're processing must be a `UserReceive` (3),
-paired with either:
-
-- a treasury send (liquidity reward), or
-- a `ContractSend` (4) **from an embedded reward source**, with the
-  receive itself having `to_address = EmptyAddress` and
-  `token_standard = EmptyTokenStandard`.
-
-The second clause is what historically broke — see
-[`docs/reference/known-issues.md`](../reference/known-issues.md).
+The walk uses `account_blocks`, so the claim must already be indexed. It always
+is during normal sync, because heights are indexed in order. After filling old
+gaps with a backfill, rebuild the reward tables (see below).
 
 ## Classification (`classifyReward`)
 
@@ -69,13 +74,11 @@ Two writes per classified reward, in
 1. **`InsertRewardTransactionBatch`** — `INSERT … ON CONFLICT (hash) DO
    NOTHING` into [`reward_transactions`](../schema/reward_transactions.md).
 2. **`UpdateCumulativeRewardsBatch`** — additive upsert into
-   [`cumulative_rewards`](../schema/cumulative_rewards.md). In the live
-   indexer this is queued unconditionally in the same momentum batch.
-   The one-shot backfill script is more defensive: it checks
-   `RowsAffected()` on `reward_transactions` and skips the cumulative
-   update when the event row already exists.
+   [`cumulative_rewards`](../schema/cumulative_rewards.md), in the same
+   momentum transaction.
 
-This two-step is critical for idempotency. See
+Because a momentum is committed whole and never indexed twice, the running
+total stays in step with the event rows. See
 [`schema/conventions.md`](../schema/conventions.md#batch-writes-and-idempotency).
 
 ## Liquidity rewards
@@ -83,22 +86,19 @@ This two-step is critical for idempotency. See
 `indexLiquidityReward` is structurally identical but skips
 `classifyReward` — the type is hardcoded as `RewardTypeLiquidity`.
 
-## Historical reward bug
+## Rebuilding
 
-For most of the indexer's lifetime, the reward-detection branch was
-silently broken because the code used literal `BlockType` ints from
-the Dart port that didn't match the Go SDK's enum values:
+`RewardRepository.Rebuild` empties both tables and derives them again from
+`account_blocks` in one transaction, with the same rules as live indexing.
+[`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
+runs it. Stop the indexer first.
 
-- Pre-fix: `block.BlockType == 4 && block.PairedAccountBlock.BlockType == 6`
-- Post-fix: `block.BlockType == BlockTypeUserReceive (3) && block.PairedAccountBlock.BlockType == BlockTypeContractSend (4)`
-
-The fix is in migration timeline; the historical-data backfill lives at
-[`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
-Run it once against any DB that has pre-fix data; thereafter the live
-indexer keeps the tables current.
+Run it once on any database written before migration 017. Earlier releases
+looked for direct sends from the reward contracts, so they missed the minted
+rewards and recorded refunds in their place.
 
 ## Tests
 
-- [`internal/indexer/rewards_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/rewards_test.go) — unit tests for `determineRewardType`.
+- [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go) — reward detection, refunds and `Rebuild` on a full `CollectReward` chain.
 - [`internal/repository/integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/integration_test.go) — `TestIntegration_Reward_CumulativeRewardsAccumulates` for the additive aggregation.
 - [`internal/repository/integration_new_tables_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/integration_new_tables_test.go) — `TestIntegration_Pillar_IsWithdrawAddress` covers the lookup that drives the pillar/delegation split.

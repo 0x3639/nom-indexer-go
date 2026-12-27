@@ -7,6 +7,41 @@ versions and major doc/code milestones.
 
 ## Unreleased
 
+### go-zenon-v1 support
+
+- The indexer works with go-zenon-v1, tested against its `dev` branch. A
+  `local-node-v1` compose profile runs a local v1 node.
+- New table `ptlcs` for the PTLC contract. `Plasma.SetVariables` and Spork calls
+  are decoded.
+- Updated `znn-sdk-go` to v0.6.0. This needs Go 1.26, and fixes `swap_assets`
+  staying empty.
+
+### Fixed
+
+Some of these left wrong rows in existing databases. A reindex is recommended;
+see [known issues](docs/reference/known-issues.md#databases-written-before-migration-017).
+
+- Chain reorganizations are detected and rolled back. Before, the abandoned
+  momentums stayed in the database.
+- Calls a contract refused are no longer recorded as if they had succeeded.
+- Rewards are recognized by the minted payout. Refunds are no longer counted as
+  rewards.
+- `accounts.znn_received` / `qsr_received` include normal receives.
+- `fusions.expiration_height` is 3600 momentums, not 360. Stake and sentinel
+  times match the contract.
+- New pillars and sentinels appear in the momentum that registered them. Tokens
+  are refreshed after `UpdateToken` and `Burn`.
+- Votes cast by producer address are stored under the pillar's owner, and votes
+  cast before their project was known are linked to it later.
+- Missing blocks and RPC errors fail the momentum, which is then retried. Before,
+  the block was skipped.
+- The indexer exits on SIGTERM. Before, it hung until it was killed.
+
+### Changed
+
+- The momentum and transaction streams resend heights that a reorganization
+  replaced, with their new hashes. Heights can therefore go back by up to 60.
+
 ### Added
 
 - Initial mkdocs-material documentation site under `docs/`, deployed
@@ -37,6 +72,13 @@ For per-migration narrative + rationale see
 | 010 | Daily stat history tables. |
 | 011 | `delegations` history table. |
 | 012 | `accounts.first_seen`, `accounts.last_seen`, `accounts.tx_count`. |
+| 013 | `indexer_sync_status`. |
+| 014 | `htlcs`. |
+| 015 | `swap_retrievals`, `swap_assets`. |
+| 016 | `bridge_time_challenges`. |
+| 017 | `ptlcs`. |
+| 018 | Corrects `fusions.expiration_height`. |
+| 019 | `momentum_undo` and the reorganization rollback. |
 
 ### API
 

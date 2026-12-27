@@ -15,8 +15,8 @@ Handler: `indexTokenContract` in `embedded.go`.
 | Method | Inputs | Triggers |
 |---|---|---|
 | `Mint` | `tokenStandard`, `amount`, `receiveAddress` | Insert into [`token_mints`](../schema/token_mints.md). |
-| `Burn` | (none) | Insert into [`token_burns`](../schema/token_burns.md); update `tokens.total_burned`. |
-| `UpdateToken` | `tokenStandard`, `owner`, `isMintable`, `isBurnable` | Set `tokens.last_update_timestamp`. |
+| `Burn` | (none) | Insert into [`token_burns`](../schema/token_burns.md); update `tokens.total_burned`; refresh the token row from the node. |
+| `UpdateToken` | `tokenStandard`, `owner`, `isMintable`, `isBurnable` | Set `tokens.last_update_timestamp`; refresh the token row from the node. |
 
 Token registration (`Issue`) is captured indirectly: `processAccountBlocks`
 upserts a [`tokens`](../schema/tokens.md) row whenever a block carries a
@@ -44,6 +44,11 @@ upserts a [`tokens`](../schema/tokens.md) row whenever a block carries a
     - `tokens.last_update_timestamp`: bumped via
       `UpdateLastUpdateTimestampBatch`.
 
+After an accepted `Burn` or `UpdateToken`, `processAccountBlocks` also calls
+`refreshToken`. It reads the token with `TokenApi.GetByZts` and upserts supply,
+owner and flags. Neither call moves the token, so no block in the momentum
+carries its new `TokenInfo`.
+
 ## Special computation
 
 None — every value comes from either the decoded inputs or the paired
@@ -59,5 +64,6 @@ send block.
 `token_mints.issuer` is the **direct** caller of `Mint`. For
 embedded-contract reward mints this is the reward source (Pillar,
 Sentinel, Stake, or Liquidity contract address). For owner-initiated
-mints it's the token owner. The reward classifier in
-[`rewards.md`](rewards.md) reads `issuer` to attribute rewards.
+mints it's the token owner. The reward detection in
+[`rewards.md`](rewards.md) follows the same `Mint` call to find a reward's
+source.

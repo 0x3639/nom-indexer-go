@@ -42,6 +42,7 @@ no-foreign-keys design apply uniformly.
 | [`stakes`](stakes.md) | Staking entries (with ABI-derived `cancel_id`). |
 | [`fusions`](fusions.md) | Plasma fusion entries (with ABI-derived `cancel_id`). |
 | [`htlcs`](htlcs.md) | Hash-time-locked contract entries (Create → Unlock/Reclaim). |
+| [`ptlcs`](ptlcs.md) | Point-time-locked contract entries (go-zenon-v1 networks). |
 
 ### Accelerator-Z
 
@@ -87,6 +88,12 @@ no-foreign-keys design apply uniformly.
 | [`token_stat_histories`](token_stat_histories.md) | Daily per-token mints/burns + carried state. |
 | [`pillar_stat_histories`](pillar_stat_histories.md) | Daily per-pillar weight + delegator count. |
 | [`bridge_stat_histories`](bridge_stat_histories.md) | Daily per-(network, chain, token) wrap/unwrap volume. |
+
+### Internal
+
+| Table | What it holds |
+|---|---|
+| [`momentum_undo`](momentum_undo.md) | Undo log for chain reorganizations. |
 
 ## Where rows come from
 

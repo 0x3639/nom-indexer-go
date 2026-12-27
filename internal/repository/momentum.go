@@ -42,13 +42,25 @@ func (r *MomentumRepository) Insert(ctx context.Context, m *models.Momentum) err
 	return err
 }
 
-// InsertBatch inserts multiple momentums using a batch
+// InsertBatch queues the momentum insert for a height that is not indexed yet.
+// There is deliberately no ON CONFLICT clause: a duplicate height must fail the
+// transaction, because the counters queued alongside it (tx counts, flow
+// totals, cumulative rewards, burns) are increments and would be applied twice.
 func (r *MomentumRepository) InsertBatch(ctx context.Context, batch *pgx.Batch, m *models.Momentum) {
 	batch.Queue(`
 		INSERT INTO momentums (height, hash, timestamp, tx_count, producer, producer_owner, producer_name)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (height) DO NOTHING`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		m.Height, m.Hash, m.Timestamp, m.TxCount, m.Producer, m.ProducerOwner, m.ProducerName)
+}
+
+// RollbackTo restores the database to the state it had right after height was
+// indexed, using the undo log, and returns the number of momentums removed. It
+// fails without changing anything if the log does not cover every momentum
+// above height.
+func (r *MomentumRepository) RollbackTo(ctx context.Context, height uint64) (int64, error) {
+	var removed int64
+	err := r.pool.QueryRow(ctx, `SELECT rollback_momentums($1)`, int64(height)).Scan(&removed)
+	return removed, err
 }
 
 // GetByHeight retrieves a momentum by height

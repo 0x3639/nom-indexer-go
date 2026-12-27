@@ -80,6 +80,12 @@ func catalog() schemaOverview {
 			{Name: "fusions", Domain: "sentinels_stakes_plasma", Purpose: "Plasma fusion entries (with ABI-derived cancel_id).",
 				Tools: []string{"list_fusions", "list_account_fusions"}},
 
+			// Atomic swaps + legacy swap
+			{Name: "htlcs", Domain: "atomic_swaps", Purpose: "Hash time-locked contracts and how each was settled."},
+			{Name: "ptlcs", Domain: "atomic_swaps", Purpose: "Point time-locked contracts and how each was settled."},
+			{Name: "swap_retrievals", Domain: "atomic_swaps", Purpose: "Claims of pre-genesis balances from the swap contract."},
+			{Name: "swap_assets", Domain: "atomic_swaps", Purpose: "Unclaimed pre-genesis balances per key id hash."},
+
 			// Accelerator-Z
 			{Name: "projects", Domain: "accelerator_z", Purpose: "Accelerator-Z funding projects.",
 				Tools: []string{"list_projects", "get_project", "get_project_voting_report"}},
@@ -105,6 +111,7 @@ func catalog() schemaOverview {
 			{Name: "bridge_guardians", Domain: "bridge", Purpose: "Active guardian set."},
 			{Name: "bridge_orchestrator_info", Domain: "bridge", Purpose: "Singleton with orchestrator parameters."},
 			{Name: "bridge_security_info", Domain: "bridge", Purpose: "Singleton with security delay parameters."},
+			{Name: "bridge_time_challenges", Domain: "bridge", Purpose: "Pending delay windows for security-sensitive bridge methods."},
 
 			// Daily snapshots
 			{Name: "network_stat_histories", Domain: "daily_snapshots", Purpose: "Daily network-wide totals + activity."},

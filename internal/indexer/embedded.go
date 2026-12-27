@@ -37,9 +37,25 @@ func (i *Indexer) indexEmbeddedContracts(ctx context.Context, batch *pgx.Batch, 
 		i.indexTokenContract(ctx, batch, block, txData, m)
 	case models.HtlcAddress:
 		i.indexHtlcContract(ctx, batch, block, txData, m)
+	case models.PtlcAddress:
+		i.indexPtlcContract(batch, block, txData, m)
 	case models.SwapAddress:
 		i.indexSwapContract(ctx, batch, block, txData, m)
 	}
+}
+
+// contractTime returns the time an embedded contract saw while producing a
+// receive block: that of the momentum the block acknowledges, which precedes
+// the momentum that includes it.
+func (i *Indexer) contractTime(ctx context.Context, block *api.AccountBlock, m *api.Momentum) int64 {
+	acknowledged, err := i.repos.Momentum.GetByHeight(ctx, block.MomentumAcknowledged.Height)
+	if err != nil {
+		i.logger.Warn("acknowledged momentum not indexed; using the including one's time",
+			zap.Uint64("acknowledged", block.MomentumAcknowledged.Height),
+			zap.String("hash", block.Hash.String()), zap.Error(err))
+		return int64(m.TimestampUnix)
+	}
+	return acknowledged.Timestamp
 }
 
 // indexPillarContract handles pillar contract events
@@ -62,35 +78,39 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 				MomentumHeight:    int64(m.Height),
 				MomentumTimestamp: int64(m.TimestampUnix),
 				MomentumHash:      m.Hash.String(),
+
+				GiveMomentumRewardPercentage: i.pillarPercentage(txData, "giveBlockRewardPercentage"),
+				GiveDelegateRewardPercentage: i.pillarPercentage(txData, "giveDelegateRewardPercentage"),
 			}
 			i.repos.PillarUpdate.InsertBatch(batch, update)
 
-			// Check descendant blocks for Burn transaction to get slot cost
-			// Note: DescendantBlocks are nom.AccountBlock type with limited fields
-			// The descendant's ToAddress and Amount are accessible for determining QSR burn
-			if len(block.DescendantBlocks) > 0 {
-				descendant := block.DescendantBlocks[0]
-				if descendant.ToAddress.String() == models.TokenAddress {
-					// The descendant is a Burn transaction to the token contract
-					slotCostQsr := safeBigIntToInt64(descendant.Amount, i.logger,
-						"pillar slot cost overflow",
-						zap.String("name", name),
-						zap.String("owner", ownerAddress))
-					i.repos.Pillar.UpdateSpawnInfoBatch(batch, ownerAddress, int64(m.TimestampUnix), slotCostQsr)
-					i.logger.Debug("pillar registered with spawn info",
-						zap.String("name", name),
-						zap.String("owner", ownerAddress),
-						zap.Int64("slotCost", slotCostQsr))
-				}
+			// The QSR slot cost is burned by a descendant call to the token contract.
+			var slotCostQsr int64
+			if len(block.DescendantBlocks) > 0 && block.DescendantBlocks[0].ToAddress.String() == models.TokenAddress {
+				slotCostQsr = safeBigIntToInt64(block.DescendantBlocks[0].Amount, i.logger,
+					"pillar slot cost overflow",
+					zap.String("name", name),
+					zap.String("owner", ownerAddress))
 			}
+			i.repos.Pillar.InsertRegisteredBatch(batch, &models.Pillar{
+				OwnerAddress:                 ownerAddress,
+				ProducerAddress:              producerAddress,
+				WithdrawAddress:              rewardAddress,
+				Name:                         name,
+				GiveMomentumRewardPercentage: update.GiveMomentumRewardPercentage,
+				GiveDelegateRewardPercentage: update.GiveDelegateRewardPercentage,
+				SlotCostQsr:                  slotCostQsr,
+				SpawnTimestamp:               int64(m.TimestampUnix),
+			})
 		}
 	case "UpdatePillar":
 		// Record pillar update
 		name := txData.Inputs["name"]
 		producerAddress := txData.Inputs["producerAddress"]
 		rewardAddress := txData.Inputs["rewardAddress"]
-		pillarOwner := txData.Inputs["pillarOwner"]
-		if name != "" && pillarOwner != "" {
+		if name != "" && block.PairedAccountBlock != nil {
+			// The contract only accepts UpdatePillar from the pillar's owner.
+			pillarOwner := block.PairedAccountBlock.Address.String()
 			update := &models.PillarUpdate{
 				OwnerAddress:      pillarOwner,
 				ProducerAddress:   producerAddress,
@@ -99,6 +119,9 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 				MomentumHeight:    int64(m.Height),
 				MomentumTimestamp: int64(m.TimestampUnix),
 				MomentumHash:      m.Hash.String(),
+
+				GiveMomentumRewardPercentage: i.pillarPercentage(txData, "giveBlockRewardPercentage"),
+				GiveDelegateRewardPercentage: i.pillarPercentage(txData, "giveDelegateRewardPercentage"),
 			}
 			i.repos.PillarUpdate.InsertBatch(batch, update)
 		}
@@ -107,8 +130,12 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 		// the previous open interval if any, then open a new one).
 		pillarName := txData.Inputs["name"]
 		if pillarName != "" && block.PairedAccountBlock != nil {
-			pillarOwner := i.getPillarOwnerAddress(pillarName)
-			if pillarOwner != "" {
+			pillarOwner := i.resolvePillarOwner(ctx, pillarName, m.Height)
+			if pillarOwner == "" {
+				i.logger.Warn("delegation to unknown pillar not recorded",
+					zap.String("pillar", pillarName),
+					zap.String("hash", block.Hash.String()))
+			} else {
 				delegatorAddress := block.PairedAccountBlock.Address.String()
 				ts := int64(m.TimestampUnix)
 				i.repos.Account.UpdateDelegateBatch(batch, delegatorAddress, pillarOwner, ts)
@@ -140,6 +167,16 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 	}
 }
 
+// pillarPercentage reads a reward-share percentage from a pillar call's inputs.
+func (i *Indexer) pillarPercentage(txData *models.TxData, input string) int16 {
+	pct, err := strconv.ParseInt(txData.Inputs[input], 10, 16)
+	if err != nil {
+		i.logger.Warn("invalid pillar percentage",
+			zap.String("input", input), zap.String("value", txData.Inputs[input]), zap.Error(err))
+	}
+	return int16(pct)
+}
+
 // indexStakeContract handles stake contract events
 func (i *Indexer) indexStakeContract(ctx context.Context, batch *pgx.Batch, block *api.AccountBlock, txData *models.TxData, m *api.Momentum) {
 	method := txData.Method
@@ -158,13 +195,14 @@ func (i *Indexer) indexStakeContract(ctx context.Context, batch *pgx.Batch, bloc
 			znnAmount := safeBigIntToInt64(block.PairedAccountBlock.Amount, i.logger,
 				"stake amount overflow",
 				zap.String("stakeID", stakeID))
+			start := i.contractTime(ctx, block, m)
 			stake := &models.Stake{
 				ID:                  stakeID,
 				Address:             block.PairedAccountBlock.Address.String(),
 				ZnnAmount:           znnAmount,
-				StartTimestamp:      int64(m.TimestampUnix),
+				StartTimestamp:      start,
 				DurationInSec:       duration,
-				ExpirationTimestamp: int64(m.TimestampUnix) + int64(duration),
+				ExpirationTimestamp: start + int64(duration),
 				IsActive:            true,
 				CancelID:            i.getStakeCancelID(stakeID),
 			}
@@ -186,6 +224,10 @@ func (i *Indexer) indexSentinelContract(ctx context.Context, batch *pgx.Batch, b
 	method := txData.Method
 
 	switch method {
+	case "Register":
+		if block.PairedAccountBlock != nil {
+			i.repos.Sentinel.InsertRegisteredBatch(batch, block.PairedAccountBlock.Address.String(), i.contractTime(ctx, block, m))
+		}
 	case "Revoke":
 		// Mark sentinel as inactive
 		if block.PairedAccountBlock != nil {
@@ -221,7 +263,7 @@ func (i *Indexer) indexPlasmaContract(ctx context.Context, batch *pgx.Batch, blo
 				MomentumTimestamp: int64(m.TimestampUnix),
 				MomentumHeight:    int64(m.Height),
 				MomentumHash:      m.Hash.String(),
-				ExpirationHeight:  int64(m.Height) + models.FusionExpirationBlocks,
+				ExpirationHeight:  int64(block.MomentumAcknowledged.Height) + models.FusionExpirationBlocks,
 				IsActive:          true,
 				CancelID:          i.getFusionCancelID(fusionID),
 			}
@@ -263,15 +305,20 @@ func (i *Indexer) indexAcceleratorContract(ctx context.Context, batch *pgx.Batch
 				projectID, phaseID, _ = i.repos.ProjectPhase.GetProjectAndPhaseIDFromVotingID(ctx, votingID)
 			}
 
-			// Get voter address - for VoteByName, resolve pillar name to owner
+			// The contract keeps one vote per pillar however it was cast, so
+			// both methods are stored under the pillar's owner address.
 			voterAddress := block.PairedAccountBlock.Address.String()
+			var owner string
 			if method == "VoteByName" {
-				pillarName := txData.Inputs["name"]
-				if pillarName != "" {
-					if owner := i.getPillarOwnerAddress(pillarName); owner != "" {
-						voterAddress = owner
-					}
-				}
+				owner = i.resolvePillarOwner(ctx, txData.Inputs["name"], m.Height)
+			} else {
+				owner, _ = i.getPillarInfoForProducer(ctx, voterAddress, m.Height)
+			}
+			if owner != "" {
+				voterAddress = owner
+			} else {
+				i.logger.Warn("vote by unknown pillar stored under its sender",
+					zap.String("method", method), zap.String("sender", voterAddress))
 			}
 
 			vote := &models.Vote{
@@ -315,14 +362,17 @@ func (i *Indexer) indexTokenContract(ctx context.Context, batch *pgx.Batch, bloc
 		tokenStandard := txData.Inputs["tokenStandard"]
 		amountStr := txData.Inputs["amount"]
 		receiver := txData.Inputs["receiveAddress"]
-		amount, err := strconv.ParseInt(amountStr, 10, 64)
-		if err != nil {
+		rawAmount, ok := new(big.Int).SetString(amountStr, 10)
+		if !ok {
 			i.logger.Warn("invalid mint amount",
 				zap.String("amount", amountStr),
-				zap.String("hash", block.Hash.String()),
-				zap.Error(err))
+				zap.String("hash", block.Hash.String()))
 			return
 		}
+		amount := safeBigIntToInt64(rawAmount, i.logger,
+			"token mint amount overflow",
+			zap.String("hash", block.Hash.String()),
+			zap.String("token", tokenStandard))
 		mint := &models.TokenMint{
 			AccountBlockHash:  block.Hash.String(),
 			MomentumHeight:    int64(m.Height),
@@ -367,7 +417,7 @@ func (i *Indexer) indexTokenContract(ctx context.Context, batch *pgx.Batch, bloc
 			zap.Int64("amount", burnAmount))
 
 	case "UpdateToken":
-		// Update token last update timestamp
+		// The new owner and flags are written by refreshToken.
 		tokenStandard := txData.Inputs["tokenStandard"]
 		if tokenStandard != "" {
 			i.repos.Token.UpdateLastUpdateTimestampBatch(batch, tokenStandard, int64(m.TimestampUnix))

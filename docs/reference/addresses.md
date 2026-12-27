@@ -17,11 +17,12 @@ Every constant in
 | `SentinelAddress` | `z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r` | Sentinel registration. Source of sentinel rewards. |
 | `StakeAddress` | `z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62` | Staking. Source of stake rewards. |
 | `AcceleratorAddress` | `z1qxemdeddedxaccelerat0rxxxxxxxxxxp4tk22` | Accelerator-Z (projects, phases, votes). |
-| `SwapAddress` | `z1qxemdeddedxswapxxxxxxxxxxxxxxxxxxl4yww` | Cross-token swap (not indexed today — no per-method handler). |
+| `SwapAddress` | `z1qxemdeddedxswapxxxxxxxxxxxxxxxxxxl4yww` | Legacy genesis swap (`RetrieveAssets`). |
 | `LiquidityAddress` | `z1qxemdeddedxlyquydytyxxxxxxxxxxxxflaaae` | Liquidity program. Source of liquidity rewards. |
 | `BridgeAddress` | `z1qxemdeddedxdrydgexxxxxxxxxxxxxxxmqgr0d` | Bridge wrap/unwrap. |
-| `HtlcAddress` | `z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw` | Hash time-locked contracts (not indexed today). |
-| `SporkAddress` | `z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48` | Spork governance (not indexed today). |
+| `HtlcAddress` | `z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw` | Hash-time-locked contracts. |
+| `PtlcAddress` | `z1qxemdeddedxptlcxxxxxxxxxxxxxxxxx6lqady` | Point-time-locked contracts (go-zenon-v1). |
+| `SporkAddress` | `z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48` | Spork governance. Calls are decoded, but there is no handler. |
 
 ## Special addresses
 
@@ -43,9 +44,7 @@ Every constant in
 | Constant | Value | Meaning |
 |---|---|---|
 | `GenesisMomentumTime` | `1637755210` (Nov 24, 2021) | Unix timestamp of genesis. |
-| `MomentumBlockTimeSec` | `10` | Target seconds-per-block. |
-| `FusionExpirationTime` | `3600` (1 hour) | Wall-clock window before a fusion becomes cancellable. |
-| `FusionExpirationBlocks` | `360` | Same window expressed as blocks (`3600 / 10`). |
+| `FusionExpirationBlocks` | `3600` | Momentums a fusion stays locked (about 10 hours). |
 
 ## Block types
 
@@ -61,12 +60,9 @@ not from this repo's constants:
 | `BlockTypeContractSend` | 4 | Contract-initiated send (e.g., reward mint). |
 | `BlockTypeContractReceive` | 5 | Contract-initiated receive. |
 
-These were the source of a historical indexing bug — see
-[`known-issues.md`](known-issues.md).
-
 ## Helpers
 
 | Function | Returns |
 |---|---|
-| `models.EmbeddedContractAddresses()` | All 11 embedded contract addresses as a slice. |
+| `models.EmbeddedContractAddresses()` | All 12 embedded contract addresses as a slice. |
 | `models.IsEmbeddedContract(addr)` | `true` if `addr` matches any embedded contract. Used by the decoder to decide whether to attempt ABI decoding. |

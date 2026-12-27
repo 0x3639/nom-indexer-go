@@ -78,6 +78,42 @@ services:
     networks:
       - nom-indexer
 
+  # Optional local go-zenon-v1 node (the clean-room rewrite of znnd), built
+  # from its dev branch until dev is merged to main. Use instead of the
+  # `local-node` profile, not alongside it: both publish the same P2P port.
+  #
+  #   docker compose --profile local-node-v1 up -d --build
+  # Then set NODE_URL_WS=ws://znnd-v1:35998 in .env.
+  #
+  # v1 has its own storage format, so it keeps a separate volume and always
+  # syncs from genesis; go-zenon snapshots (znnd-bootstrap) do not work here.
+  znnd-v1:
+    profiles: ["local-node-v1"]
+    build:
+      context: .
+      dockerfile: Dockerfile.znnd-v1
+      args:
+        ZNND_V1_GIT_REF: ${ZNND_V1_GIT_REF:-dev}
+    container_name: nom-indexer-znnd-v1
+    restart: unless-stopped
+    ports:
+      # P2P only; RPC/WS stay internal to the compose network.
+      - "35995:35995/tcp"
+      - "35995:35995/udp"
+    volumes:
+      - znnd_v1_data:/root/.znn
+      # v1 binds RPC to 127.0.0.1 and rejects unknown Host headers by default;
+      # both have to be opened for the indexer container to reach it.
+      - ./configs/znnd-v1.config.json:/etc/znnd/config.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null --connect-timeout 5 http://localhost:35997 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - nom-indexer
+
   indexer:
     build:
       context: .
@@ -200,3 +236,5 @@ volumes:
   # Named (not bind-mounted) so the znnd-bootstrap one-shot can share it
   # with znnd at /data and /root/.znn respectively.
   znnd_data:
+  # go-zenon-v1 chain data (local-node-v1 profile).
+  znnd_v1_data:

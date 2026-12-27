@@ -38,6 +38,7 @@ Hash-formatted flat index of every documentation page, generated from mkdocs.yml
 - [stakes](docs/schema/stakes.md): One row per `Stake.Stake` event. Tracks the staked amount, duration, expiry,
 - [fusions](docs/schema/fusions.md): Plasma fusion entries — QSR fused (locked) to grant plasma to a beneficiary
 - [htlcs](docs/schema/htlcs.md): One row per HTLC (hash-time-locked contract) entry. An HTLC is a conditional
+- [ptlcs](docs/schema/ptlcs.md): One row per PTLC (point-time-locked contract) entry. A PTLC works like an
 ### Accelerator-Z
 
 - [projects](docs/schema/projects.md): Accelerator-Z funding proposals. Refreshed from
@@ -68,6 +69,9 @@ Hash-formatted flat index of every documentation page, generated from mkdocs.yml
 - [token_stat_histories](docs/schema/token_stat_histories.md): Daily per-token snapshot. For each (date, token) the row records that day's
 - [pillar_stat_histories](docs/schema/pillar_stat_histories.md): Daily per-pillar snapshot. Captures rank, weight, and active-delegator count
 - [bridge_stat_histories](docs/schema/bridge_stat_histories.md): Daily per-(network, chain, token) bridge volume snapshot. Aggregates wrap
+### Internal
+
+- [momentum_undo](docs/schema/momentum_undo.md): Undo log for chain reorganizations. It holds the row changes of the last 60
 ## Indexing
 
 - [Overview](docs/indexing/index.md): How a momentum becomes rows. Starting at the wire and ending at committed
@@ -79,7 +83,7 @@ Hash-formatted flat index of every documentation page, generated from mkdocs.yml
 - [Token contract](docs/indexing/token-contract.md): `z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0` — `TokenAddress`.
 - [Liquidity contract](docs/indexing/liquidity-contract.md): `z1qxemdeddedxlyquydytyxxxxxxxxxxxxflaaae` — `LiquidityAddress`.
 - [Bridge contract](docs/indexing/bridge-contract.md): `z1qxemdeddedxdrydgexxxxxxxxxxxxxxxmqgr0d` — `BridgeAddress`.
-- [Rewards](docs/indexing/rewards.md): Reward indexing is the most subtle piece of the per-block pipeline. It
+- [Rewards](docs/indexing/rewards.md): Reward indexing is the most subtle piece of the per-block pipeline, because
 - [ABI decoding](docs/indexing/abi-decoding.md): How raw account-block call data becomes `(method, inputs)` for the
 ## Operations
 

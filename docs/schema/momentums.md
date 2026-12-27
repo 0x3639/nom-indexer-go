@@ -40,12 +40,14 @@ table that has a `momentum_height` or `momentum_hash` column joins back here.
 [`MomentumRepository.InsertBatch`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/momentum.go)
 is queued at the end of every `processMomentum` call in
 [`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go).
-The INSERT uses `ON CONFLICT (height) DO NOTHING`, so a momentum retried after
-a partial-batch rollback is idempotent.
+It is a plain INSERT: indexing a height that is already stored fails and rolls
+the whole momentum back, so its counters cannot be applied twice. After a chain
+reorganization the rows of the abandoned branch are removed and the heights are
+indexed again with new hashes (see
+[Sync and recovery](../architecture/sync-and-recovery.md#chain-reorganizations)).
 
 The pillar lookup that fills `producer_owner` / `producer_name` runs before
-the batch is sent (see `getPillarInfoForProducer`); a brand-new pillar may
-appear here with empty fields until the next cached-data refresh.
+the batch is sent (see `getPillarInfoForProducer`).
 
 ## Read patterns
 

@@ -58,7 +58,8 @@ transaction counter that mirrors the `/transactions` row count.
   increment the relevant `znn_*` / `qsr_*` column and update
   `first_active_at` (MIN) / `last_active_at` (MAX) atomically. Only ZNN and
   QSR token standards write to the flow columns; other tokens update activity
-  only.
+  only. A receive block carries no amount of its own, so the received amount
+  and token come from the paired send block.
 - **`tx_count` + `first_seen` / `last_seen`** — `BumpTxCountBatch` in the
   same file. Called once per role the address plays in each block (sender +
   recipient, deduped for self-sends), so the counter matches the

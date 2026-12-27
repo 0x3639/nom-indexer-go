@@ -125,11 +125,9 @@ func TransactionsStream(
 		ctx := conn.CloseRead(context.Background())
 
 		// 5. Optional replay + filter + live.
-		cursor := txStreamCursor{}
+		cursor := newStreamCursor(uint64(fromMomentumHeight))
 		if fromMomentumHeight > 0 {
-			var err error
-			cursor, err = replayTransactions(ctx, conn, txRepo, momentumRepo, fromMomentumHeight, addressFilter)
-			if err != nil {
+			if err := replayTransactions(ctx, conn, txRepo, momentumRepo, fromMomentumHeight, addressFilter, cursor); err != nil {
 				_ = conn.Close(websocket.StatusInternalError, "replay failed")
 				return
 			}
@@ -138,39 +136,18 @@ func TransactionsStream(
 	}
 }
 
-// txStreamCursor tracks account-block hashes already sent at the
-// current replay/live watermark. A momentum can contain many
-// account_blocks, so height alone is not a safe duplicate key.
-type txStreamCursor struct {
-	height int64
-	hashes map[string]struct{}
-}
-
-func (c *txStreamCursor) seen(ab *dto.AccountBlock) bool {
-	if c.height > 0 && ab.MomentumHeight < c.height {
-		return true
-	}
-	if ab.MomentumHeight == c.height {
-		_, ok := c.hashes[ab.Hash]
-		return ok
-	}
-	return false
-}
-
-func (c *txStreamCursor) mark(ab *dto.AccountBlock) {
-	if ab.MomentumHeight != c.height {
-		c.height = ab.MomentumHeight
-		c.hashes = make(map[string]struct{})
-	}
-	c.hashes[ab.Hash] = struct{}{}
+// txKey identifies one inclusion of an account block. After a chain
+// reorganization the same block usually lands in a different momentum, and
+// clients need the new momentum hash.
+func txKey(ab *dto.AccountBlock) string {
+	return ab.Hash + ab.MomentumHash
 }
 
 // replayTransactions issues a single range scan against account_blocks
 // from fromMomentumHeight up to the indexer's tip (capped). Writes
-// each row as a WS frame. Returns a cursor containing the highest
-// momentum_height written and the hashes sent at that height, so the
-// live loop can suppress only true replay duplicates without dropping
-// other account_blocks from the same momentum.
+// each row as a WS frame and records it in cursor, so the live loop can
+// suppress only true replay duplicates without dropping other
+// account_blocks from the same momentum.
 func replayTransactions(
 	ctx context.Context,
 	conn *websocket.Conn,
@@ -178,17 +155,18 @@ func replayTransactions(
 	momentumRepo streamLatestMomentumRepo,
 	fromMomentumHeight int64,
 	addressFilter string,
-) (txStreamCursor, error) {
+	cursor *streamCursor,
+) error {
 	latest, err := momentumRepo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return txStreamCursor{height: fromMomentumHeight - 1}, nil
+			return nil
 		}
-		return txStreamCursor{}, err
+		return err
 	}
 	end := int64(latest.Height)
 	if fromMomentumHeight > end {
-		return txStreamCursor{height: fromMomentumHeight - 1}, nil
+		return nil
 	}
 	if end-fromMomentumHeight+1 > streamReplayMaxRows {
 		end = fromMomentumHeight + streamReplayMaxRows - 1
@@ -196,29 +174,28 @@ func replayTransactions(
 
 	rows, err := txRepo.ListByMomentumHeightRange(ctx, fromMomentumHeight, end, addressFilter, streamReplayMaxRows)
 	if err != nil {
-		return txStreamCursor{}, err
+		return err
 	}
-	var cursor txStreamCursor
 	for _, ab := range rows {
 		frame := dto.FromAccountBlock(ab)
 		if err := writeTxFrame(ctx, conn, frame); err != nil {
-			return cursor, err
+			return err
 		}
-		cursor.mark(frame)
+		cursor.markReplayed(uint64(frame.MomentumHeight), txKey(frame))
 	}
-	return cursor, nil
+	return nil
 }
 
 // runTxLive blocks on the subscriber channel + ping ticker, applying
 // the optional per-address filter before each WS write. cursor
-// suppresses replay duplicates and duplicate live notifications by
-// hash without collapsing every account_block in the same momentum.
+// suppresses replay duplicates without collapsing every account_block in
+// the same momentum or hiding blocks re-announced after a reorganization.
 func runTxLive(
 	ctx context.Context,
 	conn *websocket.Conn,
 	sub *stream.Subscriber[*dto.AccountBlock],
 	addressFilter string,
-	cursor txStreamCursor,
+	cursor *streamCursor,
 ) {
 	pingTicker := time.NewTicker(streamPingInterval)
 	defer pingTicker.Stop()
@@ -241,13 +218,13 @@ func runTxLive(
 			if addressFilter != "" && ab.Address != addressFilter && ab.ToAddress != addressFilter {
 				continue
 			}
-			if cursor.seen(ab) {
+			if cursor.skip(uint64(ab.MomentumHeight), txKey(ab)) {
 				continue
 			}
 			if err := writeTxFrame(ctx, conn, ab); err != nil {
 				return
 			}
-			cursor.mark(ab)
+			cursor.markLive(uint64(ab.MomentumHeight), txKey(ab))
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

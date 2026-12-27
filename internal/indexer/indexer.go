@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/0x3639/znn-sdk-go/embedded"
 	"github.com/0x3639/znn-sdk-go/rpc_client"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/rpc/api"
@@ -337,23 +339,40 @@ func (i *Indexer) sync(ctx context.Context) error {
 		return fmt.Errorf("prime pillar cache before catch-up: %w", err)
 	}
 
+	height, err := i.catchUp(ctx)
+	if err != nil {
+		return err
+	}
+	i.logger.Info("sync complete", zap.Uint64("height", height))
+	return nil
+}
+
+// catchUpBatchSize is the number of momentums requested per RPC call.
+const catchUpBatchSize = 100
+
+// catchUp indexes every momentum between the last committed height and the
+// node's frontier, strictly in order, and returns the height reached. It is the
+// only path that advances the indexed height: historical sync and live updates
+// both go through it, so a height is never skipped or indexed twice.
+//
+// Each momentum must build on the one indexed before it. If it does not, the
+// chain reorganized, and the orphaned momentums are rolled back first.
+func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 
-		var dbHeight uint64
-		if err := withRetry(ctx, i.logger, "GetLatestHeight", func() error {
-			h, err := i.repos.Momentum.GetLatestHeight(ctx)
-			if err != nil {
-				return err
+		var tip *models.Momentum
+		if err := withRetry(ctx, i.logger, "GetLatest", func() error {
+			m, err := i.repos.Momentum.GetLatest(ctx)
+			if errors.Is(err, pgx.ErrNoRows) {
+				m, err = &models.Momentum{}, nil // empty database: start at genesis (height 1)
 			}
-			dbHeight = h
-			return nil
+			tip = m
+			return err
 		}); err != nil {
-			return fmt.Errorf("failed to get latest height: %w", err)
+			return 0, fmt.Errorf("failed to get latest indexed momentum: %w", err)
 		}
 
 		var frontierHeight uint64
@@ -365,65 +384,55 @@ func (i *Indexer) sync(ctx context.Context) error {
 			frontierHeight = m.Height
 			return nil
 		}); err != nil {
-			return fmt.Errorf("failed to get frontier momentum: %w", err)
+			return 0, fmt.Errorf("failed to get frontier momentum: %w", err)
 		}
 
-		if dbHeight >= frontierHeight {
-			i.logger.Info("sync complete", zap.Uint64("height", dbHeight))
-			return nil
+		if tip.Height >= frontierHeight {
+			return tip.Height, nil
 		}
 
-		// Calculate start height - genesis momentum is at height 1
-		var startHeight uint64
-		if dbHeight == 0 {
-			startHeight = 1
-		} else {
-			startHeight = dbHeight + 1
-		}
-
-		// Fetch and process momentums in batches
-		batchSize := uint64(100)
+		startHeight := tip.Height + 1
 		var momentums *api.MomentumList
 		if err := withRetry(ctx, i.logger, "GetMomentumsByHeight", func() error {
-			m, err := i.client().LedgerApi.GetMomentumsByHeight(startHeight, batchSize)
+			m, err := i.client().LedgerApi.GetMomentumsByHeight(startHeight, catchUpBatchSize)
 			if err != nil {
 				return err
+			}
+			if len(m.List) == 0 {
+				return fmt.Errorf("node returned no momentums at height %d below its frontier %d", startHeight, frontierHeight)
 			}
 			momentums = m
 			return nil
 		}); err != nil {
-			return fmt.Errorf("failed to get momentums at height %d: %w", startHeight, err)
-		}
-
-		if momentums == nil || len(momentums.List) == 0 {
-			i.logger.Debug("no momentums returned", zap.Uint64("startHeight", startHeight))
-			time.Sleep(time.Second)
-			continue
+			return 0, fmt.Errorf("failed to get momentums at height %d: %w", startHeight, err)
 		}
 
 		for _, m := range momentums.List {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if m.Height != tip.Height+1 {
+				return 0, fmt.Errorf("node returned momentum %d, expected %d", m.Height, tip.Height+1)
+			}
+			if tip.Height > 0 && m.PreviousHash.String() != tip.Hash {
+				if err := i.rollbackReorg(ctx, tip); err != nil {
+					return 0, err
+				}
+				break // reload the tip and refetch from there
 			}
 
 			i.logger.Info("processing momentum",
 				zap.Uint64("height", m.Height),
 				zap.Int("txCount", len(m.Content)))
 
-			if err := i.processMomentum(ctx, m); err != nil {
-				return fmt.Errorf("failed to process momentum %d: %w", m.Height, err)
-			} else {
-				i.lastProgressAt.Store(time.Now().Unix())
+			opts := processOptions{journal: m.Height+undoWindow > frontierHeight}
+			if err := withRetry(ctx, i.logger, "processMomentum", func() error {
+				return i.processMomentum(ctx, m, opts)
+			}); err != nil {
+				return 0, fmt.Errorf("failed to process momentum %d: %w", m.Height, err)
 			}
-		}
-
-		// Update cached data periodically
-		if startHeight%1000 == 0 {
-			if err := i.updateCachedData(ctx); err != nil {
-				i.logger.Warn("failed to update cached data", zap.Error(err))
-			}
+			i.lastProgressAt.Store(time.Now().Unix())
+			tip = &models.Momentum{Height: m.Height, Hash: m.Hash.String()}
 		}
 	}
 }
@@ -463,8 +472,16 @@ func (i *Indexer) runSubscriptionLoop(ctx context.Context) error {
 	}
 }
 
-// runSubscriptionSession runs a single subscription session
-// Returns when the session ends (either by error, channel close, or SDK reconnection)
+// livePollInterval is how often a subscription session checks for new momentums
+// without having been notified. Nodes drop notifications for slow subscribers
+// (go-zenon-v1 does so silently), so notifications alone cannot be relied on.
+const livePollInterval = 30 * time.Second
+
+// runSubscriptionSession follows the chain tip for the lifetime of one
+// subscription. A notification only says that something changed; what to index
+// is always decided by catchUp, from the last committed height.
+//
+// Returns when the session ends (by error, channel close, or SDK reconnection).
 func (i *Indexer) runSubscriptionSession(ctx context.Context) error {
 	// Drain any pending restart signals before subscribing
 	select {
@@ -481,7 +498,16 @@ func (i *Indexer) runSubscriptionSession(ctx context.Context) error {
 
 	i.logger.Info("subscribed to momentums")
 
+	poll := time.NewTicker(livePollInterval)
+	defer poll.Stop()
+
 	for {
+		// Runs right after subscribing too, picking up momentums produced
+		// between the previous catch-up and the subscription.
+		if _, err := i.catchUp(ctx); err != nil {
+			return fmt.Errorf("catch up to frontier: %w", err)
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -491,31 +517,20 @@ func (i *Indexer) runSubscriptionSession(ctx context.Context) error {
 			i.logger.Info("restart signal received, ending subscription session to resubscribe")
 			return nil
 
+		case err := <-sub.Err():
+			if err == nil { // the client itself was closed (node failover)
+				return errors.New("momentum subscription ended: client closed")
+			}
+			return fmt.Errorf("momentum subscription ended: %w", err)
+
+		case <-poll.C:
+
 		case momentums, ok := <-momentumCh:
 			if !ok {
 				return fmt.Errorf("momentum subscription channel closed")
 			}
-
 			for _, m := range momentums {
-				i.logger.Info("received new momentum",
-					zap.Uint64("height", m.Height))
-
-				// Fetch full momentum details
-				fullMomentum, err := i.client().LedgerApi.GetMomentumsByHeight(m.Height, 1)
-				if err != nil || fullMomentum == nil || len(fullMomentum.List) == 0 {
-					i.logger.Error("failed to get momentum details",
-						zap.Uint64("height", m.Height),
-						zap.Error(err))
-					continue
-				}
-
-				if err := i.processMomentum(ctx, fullMomentum.List[0]); err != nil {
-					i.logger.Error("failed to process momentum",
-						zap.Uint64("height", m.Height),
-						zap.Error(err))
-				} else {
-					i.lastProgressAt.Store(time.Now().Unix())
-				}
+				i.logger.Debug("received new momentum", zap.Uint64("height", m.Height))
 			}
 		}
 	}
@@ -738,6 +753,14 @@ func (i *Indexer) updateCachedData(ctx context.Context) error {
 			break
 		}
 		projectPageIndex++
+	}
+
+	// Votes are indexed live but projects and phases only appear here, so a
+	// vote cast shortly after creation is stored before its target is known.
+	if linked, err := i.repos.Vote.LinkUnresolved(ctx); err != nil {
+		i.logger.Warn("failed to link votes to projects", zap.Error(err))
+	} else if linked > 0 {
+		i.logger.Info("linked votes to projects", zap.Int64("votes", linked))
 	}
 
 	i.logger.Info("updateCachedData: projects done", zap.Int("projects", projectCount), zap.Int("phases", phaseCount))
@@ -1199,6 +1222,22 @@ func (i *Indexer) getPillarOwnerAddress(name string) string {
 	return i.pillarNameToOwner[name]
 }
 
+// resolvePillarOwner returns the owner of the pillar that carried name at the
+// given height. Indexed registrations are consulted first because the cache only
+// knows the current pillar set: a pillar registered since the last refresh, or
+// revoked before the historical momentum being indexed, is missing from it.
+func (i *Indexer) resolvePillarOwner(ctx context.Context, name string, height uint64) string {
+	owner, err := i.repos.PillarUpdate.GetOwnerByNameAtHeight(ctx, name, int64(height))
+	if err != nil {
+		i.logger.Warn("pillar owner lookup failed, using cached pillars",
+			zap.String("name", name), zap.Error(err))
+	}
+	if owner != "" {
+		return owner
+	}
+	return i.getPillarOwnerAddress(name)
+}
+
 // getVotingID computes the voting ID for a project or phase by encoding/decoding
 // a VoteByName call. This mimics how the protocol computes the voting ID.
 func (i *Indexer) getVotingID(id string) string {
@@ -1312,7 +1351,7 @@ func (i *Indexer) GetPillars() []*models.Pillar {
 // ProcessMomentumPublic is a public wrapper for processMomentum
 // Used by the backfill tool to process individual momentums
 func (i *Indexer) ProcessMomentumPublic(ctx context.Context, m *api.Momentum) error {
-	return i.processMomentum(ctx, m)
+	return i.processMomentum(ctx, m, processOptions{})
 }
 
 // UpdateCachedDataPublic is a public wrapper for updateCachedData
@@ -1379,6 +1418,7 @@ func (i *Indexer) Backfill(ctx context.Context) error {
 	}
 
 	i.logger.Info("backfill: found gaps to fill", zap.Int("count", len(missingHeights)))
+	failed := 0
 
 	// Process each missing momentum
 	for idx, height := range missingHeights {
@@ -1396,6 +1436,7 @@ func (i *Indexer) Backfill(ctx context.Context) error {
 		// Fetch momentum from node
 		momentums, err := i.client().LedgerApi.GetMomentumsByHeight(height, 1)
 		if err != nil {
+			failed++
 			i.logger.Error("backfill: failed to fetch momentum",
 				zap.Uint64("height", height),
 				zap.Error(err))
@@ -1403,38 +1444,46 @@ func (i *Indexer) Backfill(ctx context.Context) error {
 		}
 
 		if momentums == nil || len(momentums.List) == 0 {
+			failed++
 			i.logger.Warn("backfill: momentum not found on node",
 				zap.Uint64("height", height))
 			continue
 		}
 
-		// Process the momentum
-		if processErr := i.processMomentum(ctx, momentums.List[0]); processErr != nil {
+		if err := i.backfillMomentum(ctx, momentums.List[0]); err != nil {
+			failed++
 			i.logger.Error("backfill: failed to process momentum",
 				zap.Uint64("height", height),
-				zap.Error(processErr))
-			// Try direct insert as fallback
-			i.backfillMomentumDirect(ctx, momentums.List[0])
+				zap.Error(err))
 		}
 	}
 
-	i.logger.Info("backfill: complete", zap.Int("processed", len(missingHeights)))
+	i.logger.Info("backfill: complete",
+		zap.Int("processed", len(missingHeights)-failed),
+		zap.Int("failed", failed))
+	if failed > 0 {
+		return fmt.Errorf("backfill: %d of %d momentums could not be repaired", failed, len(missingHeights))
+	}
 	return nil
 }
 
-// backfillMomentumDirect inserts just the momentum record as a fallback
-func (i *Indexer) backfillMomentumDirect(ctx context.Context, m *api.Momentum) {
-	_, err := i.pool.Exec(ctx, `
-		INSERT INTO momentums (height, hash, timestamp, tx_count, producer, producer_owner, producer_name)
-		VALUES ($1, $2, $3, $4, $5, '', '')
-		ON CONFLICT (height) DO NOTHING`,
-		m.Height, m.Hash.String(), int64(m.TimestampUnix), len(m.Content), m.Producer.String())
-	if err != nil {
-		i.logger.Error("backfill: failed to insert momentum directly",
-			zap.Uint64("height", m.Height),
-			zap.Error(err))
-	} else {
-		i.logger.Info("backfill: inserted momentum directly",
-			zap.Uint64("height", m.Height))
+// backfillMomentum indexes a missing momentum, or only the missing blocks of an
+// incomplete one, so running it again never double-counts.
+func (i *Indexer) backfillMomentum(ctx context.Context, m *api.Momentum) error {
+	stored, err := i.repos.Momentum.GetByHeight(ctx, m.Height)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return i.processMomentum(ctx, m, processOptions{})
 	}
+	if err != nil {
+		return fmt.Errorf("load stored momentum: %w", err)
+	}
+	if stored.Hash != m.Hash.String() {
+		return fmt.Errorf("stored momentum %s was orphaned by %s; reindex to repair", stored.Hash, m.Hash)
+	}
+
+	indexed, err := i.repos.AccountBlock.HashesInMomentum(ctx, int64(m.Height))
+	if err != nil {
+		return fmt.Errorf("load stored blocks: %w", err)
+	}
+	return i.processMomentum(ctx, m, processOptions{indexedBlocks: indexed})
 }

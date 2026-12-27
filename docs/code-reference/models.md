@@ -20,8 +20,8 @@ package docstring.
 
 | File | Contents |
 |---|---|
-| [`models.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/models.go) | All 30 schema-mirror structs + `RewardType` enum + `NewTxData`. |
-| [`constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go) | Embedded contract addresses, special addresses, ZTS standards, chain constants (`MomentumBlockTimeSec`, `FusionExpirationTime`, …). Also `IsEmbeddedContract` and `EmbeddedContractAddresses()`. |
+| [`models.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/models.go) | The schema-mirror structs + `RewardType` enum + `NewTxData`. |
+| [`constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go) | Embedded contract addresses, special addresses, ZTS standards, chain constants (`GenesisMomentumTime`, `FusionExpirationBlocks`). Also `IsEmbeddedContract` and `EmbeddedContractAddresses()`. |
 
 ## Structs
 
@@ -56,10 +56,10 @@ The `String()` method is also defined for log-friendly rendering.
 
 | Group | Constants |
 |---|---|
-| Embedded contract addresses | `PlasmaAddress`, `PillarAddress`, `TokenAddress`, `SentinelAddress`, `StakeAddress`, `AcceleratorAddress`, `SwapAddress`, `LiquidityAddress`, `BridgeAddress`, `HtlcAddress`, `SporkAddress` |
+| Embedded contract addresses | `PlasmaAddress`, `PillarAddress`, `TokenAddress`, `SentinelAddress`, `StakeAddress`, `AcceleratorAddress`, `SwapAddress`, `LiquidityAddress`, `BridgeAddress`, `HtlcAddress`, `PtlcAddress`, `SporkAddress` |
 | Special addresses | `EmptyAddress`, `LiquidityTreasuryAddress` |
 | Token standards | `EmptyTokenStandard`, `ZnnTokenStandard`, `QsrTokenStandard` |
-| Chain constants | `GenesisMomentumTime`, `MomentumBlockTimeSec`, `FusionExpirationTime`, `FusionExpirationBlocks` |
+| Chain constants | `GenesisMomentumTime`, `FusionExpirationBlocks` |
 | Thresholds | (defined in `internal/indexer/processor.go`: `genesisBalanceUpdateThreshold`) |
 
 See [`docs/reference/addresses.md`](../reference/addresses.md) for the

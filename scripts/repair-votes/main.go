@@ -1,5 +1,7 @@
 // repair-votes re-decodes vote data from account_blocks using the fixed SDK
 // and replaces all records in the votes table with correctly decoded values.
+// Votes the accelerator contract rejected are left out, and each pillar keeps
+// one vote per proposal, stored under its owner address. Stop the indexer first.
 //
 // Usage:
 //
@@ -30,6 +32,9 @@ import (
 )
 
 const acceleratorAddress = "z1qxemdeddedxaccelerat0rxxxxxxxxxxp4tk22"
+
+// rejectedCallData is the data of a contract-receive block whose call failed.
+const rejectedCallData = "0000000000000002"
 
 // accountBlockRow holds the fields we need from account_blocks.
 type accountBlockRow struct {
@@ -72,14 +77,15 @@ func main() {
 
 	// Query all vote account blocks
 	rows, err := pool.Query(ctx, `
-		SELECT hash, momentum_hash, momentum_timestamp, momentum_height,
-			address, data, method, paired_account_block
-		FROM account_blocks
-		WHERE to_address = $1
-			AND method IN ('VoteByName', 'VoteByProdAddress')
-			AND paired_account_block != ''
-		ORDER BY momentum_height ASC`,
-		acceleratorAddress)
+		SELECT s.hash, r.momentum_hash, r.momentum_timestamp, r.momentum_height,
+			s.address, s.data, s.method, s.paired_account_block
+		FROM account_blocks s
+		JOIN account_blocks r ON r.hash = s.paired_account_block
+		WHERE s.to_address = $1
+			AND s.method IN ('VoteByName', 'VoteByProdAddress')
+			AND r.data IS DISTINCT FROM $2
+		ORDER BY r.momentum_height ASC`,
+		acceleratorAddress, rejectedCallData)
 	if err != nil {
 		log.Fatalf("failed to query vote blocks: %v", err)
 	}
@@ -152,7 +158,7 @@ func main() {
 		}
 
 		// Resolve voter address
-		voterAddress := resolveVoterAddress(b, decoded, pillarOwners)
+		voterAddress := resolveVoterAddress(ctx, pool, b, decoded, pillarOwners)
 
 		// Resolve project/phase IDs
 		projectID, phaseID := resolveProjectPhase(ctx, pool, votingID)
@@ -209,13 +215,17 @@ func main() {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO votes (momentum_hash, momentum_timestamp, momentum_height,
 				voter_address, project_id, phase_id, voting_id, vote)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (voter_address, voting_id) DO UPDATE SET
+				momentum_hash = EXCLUDED.momentum_hash,
+				momentum_timestamp = EXCLUDED.momentum_timestamp,
+				momentum_height = EXCLUDED.momentum_height,
+				vote = EXCLUDED.vote`,
 			v.MomentumHash, v.MomentumTimestamp, v.MomentumHeight,
 			v.VoterAddress, v.ProjectID, v.PhaseID, v.VotingID, v.Vote)
 		if err != nil {
-			log.Printf("WARN: failed to insert vote (votingID=%s, voter=%s): %v",
+			log.Fatalf("failed to insert vote (votingID=%s, voter=%s), nothing changed: %v",
 				v.VotingID, v.VoterAddress, err)
-			continue
 		}
 		inserted++
 	}
@@ -224,7 +234,7 @@ func main() {
 		log.Fatalf("failed to commit transaction: %v", err)
 	}
 
-	log.Printf("done: inserted %d votes", inserted)
+	log.Printf("done: applied %d votes", inserted)
 }
 
 // backupVotesTable dumps the votes table via Docker pg_dump before we modify it.
@@ -331,9 +341,9 @@ func loadPillarOwners(ctx context.Context, pool *pgxpool.Pool) (map[string]strin
 
 // resolveVoterAddress determines the voter address.
 // For VoteByName: looks up pillar name -> owner address.
-// For VoteByProdAddress: uses the paired account block's address (already stored
-// in the address column since the paired block is the sender).
-func resolveVoterAddress(b accountBlockRow, decoded map[string]string, pillarOwners map[string]string) string {
+// For VoteByProdAddress: looks up the pillar that produced with the sender's
+// address at that height, falling back to its current producer address.
+func resolveVoterAddress(ctx context.Context, pool *pgxpool.Pool, b accountBlockRow, decoded map[string]string, pillarOwners map[string]string) string {
 	if b.Method == "VoteByName" {
 		pillarName := decoded["name"]
 		if pillarName != "" {
@@ -342,9 +352,21 @@ func resolveVoterAddress(b accountBlockRow, decoded map[string]string, pillarOwn
 			}
 			log.Printf("WARN: block %s: pillar %q not found in pillars table, using block address", b.Hash, pillarName)
 		}
+		return b.Address
 	}
-	// For VoteByProdAddress, or fallback: look up the paired account block's address
-	return b.Address
+	var owner string
+	err := pool.QueryRow(ctx, `
+		SELECT owner_address FROM (
+			(SELECT owner_address, 0 AS source FROM pillar_updates
+				WHERE producer_address = $1 AND momentum_height <= $2 ORDER BY id DESC LIMIT 1)
+			UNION ALL
+			(SELECT owner_address, 1 FROM pillars WHERE producer_address = $1 ORDER BY is_revoked LIMIT 1)
+		) t ORDER BY source LIMIT 1`, b.Address, b.MomentumHeight).Scan(&owner)
+	if err != nil {
+		log.Printf("WARN: block %s: no pillar found for producer %s, using it as the voter: %v", b.Hash, b.Address, err)
+		return b.Address
+	}
+	return owner
 }
 
 // resolveProjectPhase looks up project and phase IDs from a voting ID.

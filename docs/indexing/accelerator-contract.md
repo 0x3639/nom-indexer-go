@@ -26,8 +26,8 @@ Only individual votes are indexed in real time.
 ## Per-method write effects
 
 - **VoteByName**
-    - Resolves the voter via `getPillarOwnerAddress(name)` from the
-      cached pillar map; falls back to the paired send block's address.
+    - Resolves the voter via `resolvePillarOwner(name, height)`; falls back
+      to the paired send block's address, with a warning.
     - Resolves the proposal: tries
       `ProjectRepository.GetIDFromVotingID(id)` first; if that misses,
       `ProjectPhaseRepository.GetProjectAndPhaseIDFromVotingID(id)` for
@@ -35,8 +35,14 @@ Only individual votes are indexed in real time.
     - `votes`: `InsertBatch` upserts on `(voter_address, voting_id)` per
       migration 006's unique constraint.
 - **VoteByProdAddress**
-    - Same resolution path but the voter is the paired send block's
-      address directly (no name lookup).
+    - Same path, but the sender is the pillar's producer address, which
+      `getPillarInfoForProducer` resolves to the pillar's owner. The contract
+      keeps one vote per pillar whichever method cast it, and so does this
+      table.
+
+A vote whose project or phase is not known yet is stored with an empty
+`project_id`. `VoteRepository.LinkUnresolved` fills it in after the next
+cached-data refresh.
 
 ## Special computation
 

@@ -132,6 +132,50 @@ Distinct from the older `first_active_at` / `last_active_at` pair
 height). `tx_count` matches `pagination.total` from
 `/api/v1/accounts/{address}/transactions`.
 
+## 013 — `indexer_sync_status`
+
+Adds `indexer_sync_status`, a single row the sync watchdog keeps current: the
+database's height, the node's frontier and target, the resulting drift, the
+active node, and any failover. Lets the API answer "is the indexer healthy?"
+without asking the node.
+
+## 014 — `htlcs`
+
+Adds [`htlcs`](../schema/htlcs.md), one row per hash-time-locked contract from
+creation to unlock or reclaim.
+
+## 015 — `swap`
+
+Adds [`swap_retrievals`](../schema/swap_retrievals.md) (one row per genesis-swap
+claim) and [`swap_assets`](../schema/swap_assets.md) (what is still unclaimed).
+
+## 016 — `bridge_time_challenges`
+
+Adds [`bridge_time_challenges`](../schema/bridge_time_challenges.md), the bridge
+changes that are waiting out their security delay.
+
+## 017 — `ptlcs`
+
+Adds [`ptlcs`](../schema/ptlcs.md) for the point-time-locked contract that
+go-zenon-v1 introduces. Stays empty on networks without the PTLC spork.
+
+## 018 — `fix_fusion_expiration`
+
+Corrects [`fusions.expiration_height`](../schema/fusions.md). The indexer had
+stored `momentum_height + 360`, but the protocol locks a fusion for 3600
+momentums, counted from the momentum before the one that includes it. Existing
+rows become `momentum_height + 3599`.
+
+## 019 — `momentum_undo`
+
+Adds [`momentum_undo`](../schema/momentum_undo.md), a trigger on every table the
+per-momentum transaction writes, and the function `rollback_momentums(height)`.
+Before this, a chain reorganization left the abandoned momentums in the database
+and the new branch was indexed on top of them.
+
+The triggers do nothing unless the indexer turns them on for a transaction,
+which it does only for momentums near the node's frontier.
+
 ## What's next
 
 No migration is currently in flight. The next likely candidates,

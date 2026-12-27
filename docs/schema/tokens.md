@@ -51,8 +51,13 @@ that the cron loops keep current.
 ## Write path
 
 - **`UpsertBatch`** from `processAccountBlocks` whenever the account block
-  carries a `TokenInfo` field (token issue or update event), in
+  carries a `TokenInfo` field (any block that moves the token), in
   [`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go).
+  It refreshes the supplies, `owner`, `is_mintable`, `is_burnable` and
+  `is_utility`.
+- **`UpsertBatch`** again after an accepted `Burn` or `UpdateToken`
+  (`refreshToken`). Those calls change a token without moving it, so the
+  indexer asks the node for the new state with `TokenApi.GetByZts`.
 - **`UpdateBurnAmountBatch`** from the Token contract's `Burn` handler in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
 - **`IncrementTransactionCountBatch`** whenever a block with `TokenInfo`

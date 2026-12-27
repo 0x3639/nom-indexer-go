@@ -499,6 +499,39 @@ type Htlc struct {
 	SettleMomentumTimestamp   int64  `db:"settle_momentum_timestamp"`
 }
 
+// PtlcStatus represents the lifecycle state of a PTLC entry.
+type PtlcStatus int16
+
+const (
+	PtlcStatusActive    PtlcStatus = 0
+	PtlcStatusUnlocked  PtlcStatus = 1
+	PtlcStatusReclaimed PtlcStatus = 2
+)
+
+// PtlcNoReclaimLock is the reclaim_point_type of a PTLC created without a
+// reclaim lock. It is not a valid on-chain point type (those start at 0).
+const PtlcNoReclaimLock int16 = -1
+
+// Ptlc represents a point-time-locked contract entry.
+type Ptlc struct {
+	ID                        string `db:"id"`
+	TimeLockedAddress         string `db:"time_locked_address"`
+	DestinationAddress        string `db:"destination_address"`
+	TokenStandard             string `db:"token_standard"`
+	Amount                    int64  `db:"amount"`
+	ExpirationTimestamp       int64  `db:"expiration_timestamp"`
+	PointType                 int16  `db:"point_type"`
+	PointLock                 string `db:"point_lock"`
+	ReclaimPointType          int16  `db:"reclaim_point_type"`
+	ReclaimPointLock          string `db:"reclaim_point_lock"`
+	Status                    int16  `db:"status"`
+	Signature                 string `db:"signature"`
+	CreationMomentumHeight    int64  `db:"creation_momentum_height"`
+	CreationMomentumTimestamp int64  `db:"creation_momentum_timestamp"`
+	SettleMomentumHeight      int64  `db:"settle_momentum_height"`
+	SettleMomentumTimestamp   int64  `db:"settle_momentum_timestamp"`
+}
+
 // SwapRetrieval is one RetrieveAssets claim against the legacy genesis swap.
 type SwapRetrieval struct {
 	ID                string `db:"id"`

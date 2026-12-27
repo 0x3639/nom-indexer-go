@@ -133,34 +133,48 @@ func (r *AccountBlockRepository) GetByHash(ctx context.Context, hash string) (*m
 	return &ab, nil
 }
 
-// GetRewardDetails retrieves reward details for a receive block
-func (r *AccountBlockRepository) GetRewardDetails(ctx context.Context, receiveBlockHash string, rewardContracts []string) (map[string]interface{}, error) {
-	var rewardAmount int64
-	var source, tokenStandard string
-
+// GetRewardSource returns the reward contract whose CollectReward call produced
+// the given token-contract send, or "" if the send is not a reward payout.
+//
+// It walks the chain the protocol creates, one primary-key lookup per hop:
+//
+//	payout send -> token contract's receive -> Mint send from the reward
+//	contract -> that contract's receive -> the user's CollectReward send
+func (r *AccountBlockRepository) GetRewardSource(ctx context.Context, payoutSendHash string, rewardContracts []string) (string, error) {
+	var source string
 	err := r.pool.QueryRow(ctx, `
-		SELECT T1.amount as reward_amount, T2.address as source, T1.token_standard
-		FROM account_blocks T1
-		INNER JOIN account_blocks T2
-			ON T1.descendant_of = T2.paired_account_block AND T2.method = 'Mint'
-		INNER JOIN account_blocks T3
-			ON T2.descendant_of = T3.paired_account_block AND T3.method = 'CollectReward'
-		WHERE T1.hash = $1
-			AND (T1.token_standard = $2 OR T1.token_standard = $3)
-			AND T2.address = ANY($4)
-		ORDER BY T1.momentum_height DESC LIMIT 1`,
-		receiveBlockHash, models.ZnnTokenStandard, models.QsrTokenStandard, rewardContracts).Scan(
-		&rewardAmount, &source, &tokenStandard)
+		SELECT mint.address
+		FROM account_blocks payout
+		JOIN account_blocks token_receive  ON token_receive.hash  = payout.descendant_of
+		JOIN account_blocks mint           ON mint.hash           = token_receive.paired_account_block
+		JOIN account_blocks reward_receive ON reward_receive.hash = mint.descendant_of
+		JOIN account_blocks claim          ON claim.hash          = reward_receive.paired_account_block
+		WHERE payout.hash = $1
+			AND mint.method = 'Mint'
+			AND claim.method = 'CollectReward'
+			AND mint.address = ANY($2)`,
+		payoutSendHash, rewardContracts).Scan(&source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return source, err
+}
 
+// HashesInMomentum returns the set of block hashes stored for a momentum.
+func (r *AccountBlockRepository) HashesInMomentum(ctx context.Context, height int64) (map[string]bool, error) {
+	rows, err := r.pool.Query(ctx, `SELECT hash FROM account_blocks WHERE momentum_height = $1`, height)
 	if err != nil {
 		return nil, err
 	}
-
-	return map[string]interface{}{
-		"rewardAmount":  rewardAmount,
-		"source":        source,
-		"tokenStandard": tokenStandard,
-	}, nil
+	hashes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(hashes))
+	for _, h := range hashes {
+		set[h] = true
+	}
+	return set, nil
 }
 
 // accountBlockCols is the shared SELECT-list for account_block reads. Kept in

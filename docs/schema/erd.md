@@ -35,6 +35,8 @@ erDiagram
     accounts       ||--|| sentinels      : "owner"
     accounts       ||--o{ stakes         : "address"
     accounts       ||--o{ fusions        : "address / beneficiary"
+    accounts       ||--o{ htlcs          : "time_locked / hash_locked address"
+    accounts       ||--o{ ptlcs          : "time_locked / destination address"
 ```
 
 ## Accelerator-Z

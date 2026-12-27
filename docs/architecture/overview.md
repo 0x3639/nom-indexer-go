@@ -13,7 +13,7 @@ processes, one Postgres database, and several independent work lanes.
 flowchart LR
     node["Zenon node<br/>(WebSocket RPC)"]:::external
     idx["nom-indexer-go<br/>(cmd/indexer)"]:::core
-    pg[(PostgreSQL<br/>30 tables)]:::core
+    pg[(PostgreSQL<br/>37 tables)]:::core
     api["REST API<br/>(cmd/api)"]:::core
     mcp["MCP server<br/>(cmd/mcp)"]:::core
     web["explorer UI / SDK<br/>consumers"]:::external
@@ -95,9 +95,10 @@ sequenceDiagram
     participant I as Indexer
     participant PG as Postgres
 
-    N->>I: momentum (subscription event)
-    I->>N: GetMomentumsByHeight(h, 1)
-    N-->>I: full momentum
+    N->>I: new momentum (subscription event, used as a wake-up)
+    I->>N: GetMomentumsByHeight(next height, 100)
+    N-->>I: full momentums
+    I->>I: check height and previous hash against the stored tip
     I->>N: GetAccountBlockByHash (per block)
     N-->>I: account blocks
     I->>I: decode ABI / classify rewards
@@ -135,12 +136,15 @@ config. See [`docs/config/reference.md`](../config/reference.md).
   ([`internal/indexer/retry.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/retry.go)).
   Default: 6 attempts, 0.5s → 30s backoff, cancellable via ctx.
 - **Per-momentum batch failures** roll back the whole momentum and the
-  sync loop retries on the next pass. Idempotent inserts (`ON CONFLICT
-  DO NOTHING` or `DO UPDATE`) make retries safe.
+  sync loop retries on the next pass. Nothing of a failed momentum is kept,
+  which makes retries safe.
+- **Chain reorganizations** roll the database back to the last momentum the
+  node still agrees with, then index the new branch. See
+  [Sync and recovery](sync-and-recovery.md#chain-reorganizations).
 - **Cached-data sync failures** are non-fatal — the loop logs and
   tries again on the next tick.
-- **Subscription channel close** triggers a catch-up sync followed by
-  a fresh subscription.
+- **Subscription loss** triggers a catch-up sync followed by a fresh
+  subscription. A 30-second poll covers a subscription that goes silent.
 
 ## What's the contract?
 

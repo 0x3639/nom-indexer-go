@@ -13,6 +13,7 @@ const (
 	BridgeAddress      = "z1qxemdeddedxdrydgexxxxxxxxxxxxxxxmqgr0d"
 	HtlcAddress        = "z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw"
 	SporkAddress       = "z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48"
+	PtlcAddress        = "z1qxemdeddedxptlcxxxxxxxxxxxxxxxxx6lqady"
 )
 
 // Special addresses
@@ -31,16 +32,11 @@ const (
 // Genesis momentum timestamp (used to fetch first momentum)
 const GenesisMomentumTime = 1637755210
 
-// Fusion expiration time in seconds (1 hour)
-const FusionExpirationTime = 3600
-
-// MomentumBlockTimeSec is the target time between momentums on Zenon (10s).
-// Used to convert wall-clock durations into approximate block-height deltas.
-const MomentumBlockTimeSec = 10
-
-// FusionExpirationBlocks is FusionExpirationTime expressed as an approximate
-// number of momentums, given the chain's target block time.
-const FusionExpirationBlocks = FusionExpirationTime / MomentumBlockTimeSec
+// FusionExpirationBlocks is the number of momentums a plasma fusion is locked
+// for before CancelFuse is accepted. The protocol constant (FuseExpiration in
+// go-zenon, FuseExpirationMomentums in go-zenon-v1) is a momentum count, not a
+// number of seconds: 3600 momentums, roughly 10 hours.
+const FusionExpirationBlocks = 3600
 
 // EmbeddedContractAddresses returns all embedded contract addresses
 func EmbeddedContractAddresses() []string {
@@ -56,6 +52,7 @@ func EmbeddedContractAddresses() []string {
 		BridgeAddress,
 		HtlcAddress,
 		SporkAddress,
+		PtlcAddress,
 	}
 }
 

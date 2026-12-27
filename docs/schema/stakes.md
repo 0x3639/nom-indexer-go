@@ -16,7 +16,7 @@ correlate a future `Cancel` call with the stake it cancels.
 |---|---|---|---|---|
 | `id` | `TEXT` | NO | — | Primary key. The stake's account-block hash. |
 | `address` | `TEXT` | NO | — | Staker (`z1…`). |
-| `start_timestamp` | `BIGINT` | NO | — | Unix seconds. |
+| `start_timestamp` | `BIGINT` | NO | — | Unix seconds of the momentum the contract block acknowledged, as the contract stores it. |
 | `expiration_timestamp` | `BIGINT` | NO | — | `start_timestamp + duration_in_sec`. |
 | `znn_amount` | `BIGINT` | NO | — | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
 | `duration_in_sec` | `INT` | NO | — | Lock duration. |
@@ -52,6 +52,11 @@ correlate a future `Cancel` call with the stake it cancels.
 
 ## Gotchas
 
+- `start_timestamp` is normally one momentum (10 s) earlier than the momentum
+  that includes the stake.
+- A `Cancel` the contract rejects (for example, before expiry) leaves
+  `is_active` alone. Releases before migration 017 ignored the rejection and
+  marked the stake inactive; only a reindex corrects those rows.
 - `cancel_id` derivation depends on the SDK's ABI tables being correct.
   If a Cancel arrives but `is_active` doesn't flip, the most likely cause
   is a mismatched cancel_id (re-derive with `getStakeCancelID` and compare).

@@ -7,89 +7,96 @@ title: Sync and recovery
 How the indexer catches up from a cold start, transitions to real-time
 mode, and recovers from connection drops.
 
-## Two modes
+## One path forward
 
-| Mode | When | Driver |
-|---|---|---|
-| **Catch-up sync** | `MAX(momentums.height) < frontier height` | `Indexer.sync(ctx)` |
-| **Subscription** | caught up to frontier | `Indexer.runSubscriptionLoop(ctx)` |
+`Indexer.catchUp` is the only code that advances the indexed height. It runs
 
-`Run` calls `sync` once, then enters the subscription loop. The
-subscription loop falls back to a catch-up `sync` on every
-disconnection.
+- once at startup, through `sync`, which first loads the pillar cache;
+- after every subscription event;
+- every 30 seconds (`livePollInterval`), in case the subscription goes silent;
+- after a lost subscription, before resubscribing.
 
-## Catch-up sync
+Subscription events are only a wake-up. Their content is not used, so a
+missed or duplicated event cannot create a gap.
+
+## Catch-up
 
 ```go
-func (i *Indexer) sync(ctx context.Context) error {
-    for {
-        dbHeight := i.repos.Momentum.GetLatestHeight(ctx)   // wrapped in withRetry
-        frontier := i.client.LedgerApi.GetFrontierMomentum() // wrapped in withRetry
-        if dbHeight >= frontier.Height { return nil }       // caught up
+for {
+    tip := latest indexed momentum                       // wrapped in withRetry
+    frontier := LedgerApi.GetFrontierMomentum()          // wrapped in withRetry
+    if tip.Height >= frontier.Height { return }          // caught up
 
-        startHeight := dbHeight + 1
-        momentums := i.client.LedgerApi.GetMomentumsByHeight(startHeight, 100)
-        for _, m := range momentums.List {
-            if err := i.processMomentum(ctx, m); err != nil { return err }
-        }
+    for _, m := range GetMomentumsByHeight(tip.Height+1, 100) {
+        if m.Height != tip.Height+1 { return error }     // never skip a height
+        if m.PreviousHash != tip.Hash { rollbackReorg(); break }
+        processMomentum(m)                               // wrapped in withRetry
+        tip = m
     }
 }
 ```
 
 Key properties:
 
-- **Batch of 100.** The Ledger API supports `count` up to ~100 per
-  call; the indexer uses the max.
-- **Sequential momentum processing.** No parallelism inside the
-  batch — Postgres write order is monotonic-by-height, which makes
-  `MAX(height)` a reliable cursor.
-- **Cached-data refresh.** Every 1000 heights, the loop calls
-  `updateCachedData` to keep the pillar / sentinel / project cache
-  hot during long catch-up runs.
-- **Genesis edge case.** If `dbHeight == 0`, `startHeight = 1`. Genesis
-  has a special block-type (`BlockTypeGenesisReceive = 1`) handled by
-  the same `processMomentum` code path.
+- **Batches of 100**, processed one momentum at a time and in order, which
+  makes `MAX(height)` a reliable cursor.
+- **Every momentum must build on the stored tip.** Height and previous hash
+  are both checked before anything is written.
+- **Genesis.** An empty database starts at height 1. Genesis has its own block
+  type (`BlockTypeGenesisReceive = 1`) and uses the same code path.
+- **Cached data** (sentinels, projects, bridge) is refreshed by its own loops,
+  not by the catch-up.
 
-## Subscription mode
+## Chain reorganizations
 
-```go
-func (i *Indexer) runSubscriptionLoop(ctx context.Context) error {
-    for {
-        err := i.runSubscriptionSession(ctx)
-        if ctx.Err() != nil { return ctx.Err() }
-        i.logger.Warn("subscription ended; catch-up + resubscribe", zap.Error(err))
-        i.sync(ctx)              // catch up before resubscribing
-    }
-}
-```
+A Zenon node can replace its most recent momentums, up to 30 of them, when it
+switches to a stronger branch. `catchUp` notices because the next momentum does
+not build on the stored tip. `rollbackReorg`
+([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
+then:
 
-Each session:
+1. Compares the last 60 stored momentums (`undoWindow`) with the node's and
+   finds the newest one both have.
+2. Calls the SQL function `rollback_momentums(height)`, which restores every
+   table the per-momentum transaction writes to its state at that height.
+3. Returns to the catch-up, which indexes the new branch.
 
-1. `client.SubscriberApi.ToMomentums(ctx)` returns a channel.
-2. The loop reads momentum events off the channel, fetches each via
-   `GetMomentumsByHeight(h, 1)`, and processes.
-3. Returns either when ctx is cancelled, when the channel closes, or
-   when a "restart subscription" signal arrives via `restartSubCh`.
+The undo data is in [`momentum_undo`](../schema/momentum_undo.md). It is
+recorded only for momentums within 60 of the node's frontier, so a deep initial
+sync does not pay for it.
 
-The `restartSubCh` is fed by the SDK's `OnConnectionEstablished`
-callback — after a reconnect, the current subscription is dead and
-needs to be re-created on the fresh underlying connection.
+The rollback refuses to run, and the indexer stops advancing with an error, if
+
+- the node and the database share no momentum in the last 60 heights (wrong
+  network or an unrelated fork), or
+- the undo log does not reach back far enough. That can happen if the stored
+  tip was already on an abandoned branch when migration 019 was installed. The
+  fix is a reindex.
+
+Clients of the [streaming API](../api/index.md) see the affected heights again,
+with new hashes.
+
+## Subscription session
+
+`runSubscriptionLoop` runs one `runSubscriptionSession` after another, with a
+`sync` in between. A session subscribes with
+`SubscriberApi.ToMomentums`, runs `catchUp`, and waits for the next event or
+poll. It ends when:
+
+- the context is cancelled;
+- the subscription reports an error or its channel closes;
+- a restart signal arrives on `restartSubCh`;
+- `catchUp` fails after its retries.
 
 ## Reconnect handling
 
-The SDK owns the WebSocket lifecycle. Two callbacks are wired in
-`Indexer.Run`:
+The SDK owns the WebSocket lifecycle. Two callbacks are registered for each
+client:
 
-- `AddOnConnectionEstablishedCallback` — signals `restartSubCh` so the
-  subscription session ends and a new one starts on the fresh
-  connection.
-- `AddOnConnectionLostCallback` — logs a warning. The SDK reconnects
+- `AddOnConnectionEstablishedCallback` signals `restartSubCh`, so the session
+  ends and a new one starts on the fresh connection.
+- `AddOnConnectionLostCallback` logs a warning. The SDK reconnects
   automatically.
-
-Between callbacks, the indexer keeps trying to read from its current
-subscription channel. The catch-up sync that runs before
-re-subscription ensures no momentums are missed during the disconnect
-window.
 
 ```mermaid
 sequenceDiagram
@@ -100,7 +107,7 @@ sequenceDiagram
 
     Note over SDK,Sub: connection alive
     SDK->>Sub: momentum events
-    Sub->>Sub: processMomentum
+    Sub->>Sub: catchUp
 
     Note over SDK: connection lost
     SDK->>SDK: reconnect
@@ -123,11 +130,10 @@ wraps RPC + DB calls in the catch-up loop:
 - Returns `fmt.Errorf("%s failed after %d attempts: %w", label,
   attempts, lastErr)` on giveup.
 
-Wrapped sites: `GetLatestHeight`, `GetFrontierMomentum`,
-`GetMomentumsByHeight`. Per-block calls inside `processMomentum`
-(`GetAccountBlockByHash`, `GetAccountInfoByAddress`) are not wrapped
-— they're fast enough that a per-call retry adds latency without
-helping much; the per-momentum rollback handles their failure modes.
+Wrapped sites: loading the stored tip, `GetFrontierMomentum`,
+`GetMomentumsByHeight` and `processMomentum` as a whole. The RPC calls inside
+`processMomentum` are not wrapped individually: any failure fails the momentum,
+nothing is written, and the momentum is retried.
 
 ## Backfill
 
@@ -140,7 +146,9 @@ Two parallel paths for filling gaps in `momentums`:
 
 The backfill query identifies both "missing height" gaps and
 "incomplete momentum" rows (`tx_count > 0 AND actual_account_blocks <
-tx_count`). See [`docs/operations/backfill.md`](../operations/backfill.md).
+tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
+that cannot be repaired are logged, and the backfill then returns an error. See
+[`docs/operations/backfill.md`](../operations/backfill.md).
 
 ## What can go wrong
 
@@ -150,6 +158,8 @@ tx_count`). See [`docs/operations/backfill.md`](../operations/backfill.md).
 - **Per-momentum batch failure.** Transaction rolls back, sync retries
   the height. If the same height keeps failing, the data is genuinely
   bad — open an issue.
+- **The node switched branches.** Handled automatically; see
+  [Chain reorganizations](#chain-reorganizations).
 - **DB connection pool exhaustion.** Goroutines acquire connections;
   if `pool_size` is too small under load, ops time out. See
   [`docs/operations/failure-modes.md`](../operations/failure-modes.md).

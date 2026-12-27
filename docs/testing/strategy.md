@@ -32,7 +32,7 @@ is passed.
 ## What unit tests cover
 
 - Pure helpers — `safeBigIntToInt64`, `formatArg`, `flowColumn`,
-  `ParseCronInterval`, `withRetry`, `determineRewardType`,
+  `ParseCronInterval`, `withRetry`, `contractCallFailed`,
   `sanitizeJSONForPostgres`.
 - ABI decoding via real SDK ABIs (no DB required) —
   [`internal/indexer/decoder_real_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/decoder_real_test.go).

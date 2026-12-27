@@ -197,9 +197,9 @@ func TestTxStream_ReplayThenLive(t *testing.T) {
 
 	// First three frames are the replay (sorted ASC by momentum_height).
 	for _, want := range []string{"h100", "h101", "h105"} {
-		_, body, err := conn.Read(ctx)
-		if err != nil {
-			t.Fatalf("read %s: %v", want, err)
+		_, body, readErr := conn.Read(ctx)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", want, readErr)
 		}
 		var got dto.AccountBlock
 		_ = json.Unmarshal(body, &got)
@@ -228,17 +228,31 @@ func TestTxStream_ReplayThenLive(t *testing.T) {
 			t.Errorf("got %q, want %s (duplicate h105 should have been suppressed)", live.Hash, want)
 		}
 	}
+
+	// A reorganization re-announces lower heights: the same block in a
+	// replacement momentum must reach the client.
+	go stream.DispatchForTest(hub, &dto.AccountBlock{Hash: "h105", MomentumHeight: 104, MomentumHash: "m104b"})
+	_, body, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read after reorg: %v", err)
+	}
+	var replaced dto.AccountBlock
+	_ = json.Unmarshal(body, &replaced)
+	if replaced.MomentumHash != "m104b" {
+		t.Errorf("got %+v, want h105 in m104b", replaced)
+	}
 }
 
 func TestTxStream_ReplayLatestErrorReturnsError(t *testing.T) {
 	wantErr := errors.New("latest failed")
-	_, err := replayTransactions(
+	err := replayTransactions(
 		context.Background(),
 		nil,
 		&fakeTxRepo{},
 		&fakeTxMomentumRepo{err: wantErr},
 		100,
 		"",
+		newStreamCursor(100),
 	)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("replayTransactions error = %v, want %v", err, wantErr)

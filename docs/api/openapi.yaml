@@ -918,6 +918,14 @@ paths:
         the REST `/api/v1/momentums` endpoint for the historical
         gap and reconnect for live.
 
+        ## Chain reorganizations
+
+        When the node switches to another branch, the indexer replaces
+        the affected momentums and the stream sends those heights
+        again with their new hashes. A frame whose `height` is not
+        above the last one you saw therefore means: discard what you
+        stored from that height up. Heights can go back by up to 60.
+
         ## Close codes
 
         | Code | Meaning |
@@ -1132,6 +1140,14 @@ paths:
         scan capped at 10,000 rows; beyond that, use the REST
         `/api/v1/account_blocks` endpoint for the historical gap and
         reconnect for live.
+
+        ## Chain reorganizations
+
+        After a reorganization, blocks in the replaced momentums are
+        sent again with their new `momentum_height` and
+        `momentum_hash`. A block that did not make it into the new
+        branch is not announced; follow `/api/v1/momentums/stream` to
+        learn which heights were replaced.
 
         ## Close codes
 

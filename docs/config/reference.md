@@ -153,6 +153,15 @@ for the full walkthrough.
 | `ZNND_BOOTSTRAP_URL` | — | Public snapshot zip URL. The sibling `.hash` URL (same path, `.hash` extension) must contain the sha256. Empty = skip snapshot install and sync znnd from genesis. |
 | `ZNND_FORCE_BOOTSTRAP` | `false` | Force the bootstrap to run even if `/data/nom` already exists. Existing chain-data dirs are moved aside with a timestamp suffix (not deleted). Set true for a one-shot re-bootstrap, then unset. |
 
+The `local-node-v1` profile runs a go-zenon-v1 node instead:
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZNND_V1_GIT_REF` | `dev` | go-zenon-v1 git tag/branch/commit the `znnd-v1` image builds from. Follows `dev` until it is merged to `main`. |
+
+With that profile, set `NODE_URL_WS=ws://znnd-v1:35998`. See
+[Running go-zenon-v1](../operations/znnd-bootstrap.md#running-go-zenon-v1).
+
 When the local-node profile is active, set `NODE_URL_WS=ws://znnd:35998`
 in `.env` so the indexer container resolves znnd by docker-network
 service name instead of dialing the public test node.

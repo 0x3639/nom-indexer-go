@@ -47,18 +47,14 @@ Stake, Liquidity contracts). Companion to the rolled-up
 
 - **`indexLiquidityReward`** — receive paired with a send from
   `LiquidityTreasuryAddress`; classified `RewardTypeLiquidity`.
-- **`indexReceivedReward`** — receive paired with a contract-send from
-  pillar/sentinel/stake/liquidity to the empty token standard; classified
-  by `classifyReward` (pillar vs delegation split via
-  `IsWithdrawAddress`).
+- **`indexReceivedReward`** — receive of ZNN or QSR that the token contract
+  minted for a `CollectReward` call; classified by `classifyReward` (pillar vs
+  delegation split via `IsWithdrawAddress`). See
+  [`indexing/rewards.md`](../indexing/rewards.md) for the chain it follows.
 
-The insert uses `ON CONFLICT (hash) DO NOTHING` so it's idempotent. The
-sibling `UpdateCumulativeRewardsBatch` is still queued by the live
-indexer in the same batch, so reprocessing already-committed reward
-events outside a rollback can double-count the rollup. The
-`scripts/backfill-rewards` one-shot avoids that by checking
-`RowsAffected()` before touching cumulative rewards — see
-[`docs/schema/conventions.md`](conventions.md#batch-writes-and-idempotency).
+`RewardRepository.Rebuild`, run by `scripts/backfill-rewards`, replaces this
+table and [`cumulative_rewards`](cumulative_rewards.md) from
+[`account_blocks`](account_blocks.md).
 
 ## Read patterns
 
@@ -71,10 +67,12 @@ events outside a rollback can double-count the rollup. The
 
 ## Gotchas
 
-- The historical reward-detection bug (pre-`utils.BlockType*` fix) meant
-  no rows existed in this table for a long stretch. Run
+- Releases before migration 017 missed most rewards and could record refunds
+  (a cancelled stake, a QSR withdrawal) as rewards. Run
   [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
-  to populate them from `account_blocks`.
+  once to rebuild the table from `account_blocks`.
+- `source_address` is the contract that was asked for the reward. The sender of
+  the payout block itself is the token contract.
 - `source_address` distinguishes pillar/sentinel/stake/liquidity — but
   the pillar/delegation **split** lives in `reward_type`, not
   `source_address`. Both pillar and delegate rewards come from

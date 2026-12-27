@@ -1285,14 +1285,16 @@ momentum exists" and "the rows are committed". The function is
 
 ## Inputs
 
-`processMomentum(ctx, m *api.Momentum)` is invoked from one of:
+`processMomentum(ctx, m *api.Momentum, opts processOptions)` is invoked from
+one of:
 
-- The subscription loop's `runSubscriptionLoop` once a fresh momentum
-  arrives.
-- The catch-up sync's `sync()` while iterating
-  `GetMomentumsByHeight(start, 100)`.
-- The backfill (`Indexer.Backfill` or `cmd/backfill`) iterating
-  missing heights.
+- `catchUp`, while iterating `GetMomentumsByHeight(next, 100)`. This is the
+  only path that moves the indexed height forward, both during the initial sync
+  and when a subscription event arrives. Near the node's frontier it sets
+  `opts.journal`, which records undo data for reorganizations.
+- The backfill (`Indexer.Backfill` or `cmd/backfill`), iterating missing
+  heights. For a momentum that is stored but incomplete it passes the blocks
+  already present in `opts.indexedBlocks`, so they are not counted twice.
 
 The momentum carries its `Hash`, `Height`, `TimestampUnix`, `Producer`,
 and a `Content` slice of `api.AccountHeader` (each header has a `Hash`
@@ -1323,14 +1325,16 @@ for _, header := range m.Content {
 
 For each block:
 
-1. **Fetch full data.** `LedgerApi.GetAccountBlockByHash(header.Hash)`.
+1. **Fetch full data.** `LedgerApi.GetAccountBlockByHash(header.Hash)`. A
+   block that is missing on the node, or has another hash, fails the momentum.
 2. **Decode call data.** `tryDecodeTxData` in
    [`decoder.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/decoder.go)
    tries the Common ABI first, then the contract-specific ABI matching
    `ToAddress`. Result: a `TxData{Method, Inputs}`.
 3. **Enrich pillar inputs.** For pillar-target blocks with
-   methods that take a `name`, inject `pillarOwner` resolved from the
-   cached `pillarNameToOwner` map.
+   methods that take a `name`, inject `pillarOwner` from
+   `resolvePillarOwner`: `pillar_updates` as of this height, then the cached
+   pillar map.
 4. **Upsert the account row.** `accounts.address`, `block_count`, and
    `public_key` come from the block; flow + activity columns are
    handled in step 6.
@@ -1342,22 +1346,26 @@ For each block:
    `AddSendBatch` / `AddReceiveBatch` increment the right `znn_*` or
    `qsr_*` column and bump `first_active_at` (MIN) / `last_active_at`
    (MAX). At `m.Height == 1`, `SetGenesisBalanceBatch` records the
-   genesis seed.
+   genesis seed. A receive block carries no amount of its own, so the
+   received amount and token come from its paired send.
 7. **Update paired + descendant references.** Two follow-up `UPDATE`
    queries fix up `account_blocks.paired_account_block` and
-   `descendant_of` for previously-inserted rows.
+   `descendant_of`. They run after every block of the momentum is inserted, so
+   the order of the blocks does not matter.
 8. **Dispatch to a contract handler.** If the block is a
-   ContractReceive on an embedded contract,
+   ContractReceive on an embedded contract and the contract accepted the call
+   (see [rejected calls](../indexing/index.md#rejected-calls)),
    `indexEmbeddedContracts(ctx, batch, block, txData, m)` routes by
    `block.Address.String()` into a per-contract handler. See
    [`docs/indexing/`](../indexing/index.md).
-9. **Detect reward receives.** If the block is a UserReceive paired
-   with either the liquidity treasury or an embedded reward contract,
+9. **Detect reward receives.** If the block is a UserReceive of a
+   liquidity-treasury payment or of tokens minted for a `CollectReward` call,
    `indexLiquidityReward` / `indexReceivedReward` queues a
    `reward_transactions` row and a `cumulative_rewards` update. See
    [`docs/indexing/rewards.md`](../indexing/rewards.md).
 10. **Handle `TokenInfo`.** If `block.TokenInfo` is non-nil, upsert
-    the `tokens` row (Issue / token metadata refresh).
+    the `tokens` row. After an accepted `Burn` or `UpdateToken`, the token is
+    read from the node instead, because no block carries its new state.
 
 ## Step 3 — refresh balances
 
@@ -1368,7 +1376,9 @@ if m.Height > 1 && len(m.Content) < genesisBalanceUpdateThreshold {
 ```
 
 For each touched address, fetch its `AccountInfo` and upsert
-`balances` rows. Skipped for momentums with ≥1000 account blocks
+`balances` rows. An RPC error fails the momentum, so it is retried. The node's
+answer also covers blocks that are not in a momentum yet, so a balance can be a
+few seconds ahead of `account_blocks`. Skipped for momentums with ≥1000 account blocks
 (genesis) — see
 [`schema/balances.md`](../schema/balances.md).
 
@@ -1378,8 +1388,8 @@ After the account-block work, the indexer resolves the momentum
 producer to a pillar owner/name. If a pillar owner is known,
 `PillarRepository.IncrementMomentumCountBatch` queues the
 `produced_momentum_count` increment. Then `MomentumRepository.InsertBatch`
-adds the parent `momentums` row at the end of the batch. The momentum
-insert is idempotent via `ON CONFLICT (height) DO NOTHING`.
+adds the parent `momentums` row at the end of the batch. It is a plain
+`INSERT`: a height that is already stored is an error, not a silent skip.
 
 ## Step 5 — open the transaction, send the batch, commit
 
@@ -1463,7 +1473,7 @@ processes, one Postgres database, and several independent work lanes.
 flowchart LR
     node["Zenon node<br/>(WebSocket RPC)"]:::external
     idx["nom-indexer-go<br/>(cmd/indexer)"]:::core
-    pg[(PostgreSQL<br/>30 tables)]:::core
+    pg[(PostgreSQL<br/>37 tables)]:::core
     api["REST API<br/>(cmd/api)"]:::core
     mcp["MCP server<br/>(cmd/mcp)"]:::core
     web["explorer UI / SDK<br/>consumers"]:::external
@@ -1545,9 +1555,10 @@ sequenceDiagram
     participant I as Indexer
     participant PG as Postgres
 
-    N->>I: momentum (subscription event)
-    I->>N: GetMomentumsByHeight(h, 1)
-    N-->>I: full momentum
+    N->>I: new momentum (subscription event, used as a wake-up)
+    I->>N: GetMomentumsByHeight(next height, 100)
+    N-->>I: full momentums
+    I->>I: check height and previous hash against the stored tip
     I->>N: GetAccountBlockByHash (per block)
     N-->>I: account blocks
     I->>I: decode ABI / classify rewards
@@ -1585,12 +1596,15 @@ config. See [`docs/config/reference.md`](../config/reference.md).
   ([`internal/indexer/retry.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/retry.go)).
   Default: 6 attempts, 0.5s → 30s backoff, cancellable via ctx.
 - **Per-momentum batch failures** roll back the whole momentum and the
-  sync loop retries on the next pass. Idempotent inserts (`ON CONFLICT
-  DO NOTHING` or `DO UPDATE`) make retries safe.
+  sync loop retries on the next pass. Nothing of a failed momentum is kept,
+  which makes retries safe.
+- **Chain reorganizations** roll the database back to the last momentum the
+  node still agrees with, then index the new branch. See
+  [Sync and recovery](sync-and-recovery.md#chain-reorganizations).
 - **Cached-data sync failures** are non-fatal — the loop logs and
   tries again on the next tick.
-- **Subscription channel close** triggers a catch-up sync followed by
-  a fresh subscription.
+- **Subscription loss** triggers a catch-up sync followed by a fresh
+  subscription. A 30-second poll covers a subscription that goes silent.
 
 ## What's the contract?
 
@@ -1609,89 +1623,96 @@ title: Sync and recovery
 How the indexer catches up from a cold start, transitions to real-time
 mode, and recovers from connection drops.
 
-## Two modes
+## One path forward
 
-| Mode | When | Driver |
-|---|---|---|
-| **Catch-up sync** | `MAX(momentums.height) < frontier height` | `Indexer.sync(ctx)` |
-| **Subscription** | caught up to frontier | `Indexer.runSubscriptionLoop(ctx)` |
+`Indexer.catchUp` is the only code that advances the indexed height. It runs
 
-`Run` calls `sync` once, then enters the subscription loop. The
-subscription loop falls back to a catch-up `sync` on every
-disconnection.
+- once at startup, through `sync`, which first loads the pillar cache;
+- after every subscription event;
+- every 30 seconds (`livePollInterval`), in case the subscription goes silent;
+- after a lost subscription, before resubscribing.
 
-## Catch-up sync
+Subscription events are only a wake-up. Their content is not used, so a
+missed or duplicated event cannot create a gap.
+
+## Catch-up
 
 ```go
-func (i *Indexer) sync(ctx context.Context) error {
-    for {
-        dbHeight := i.repos.Momentum.GetLatestHeight(ctx)   // wrapped in withRetry
-        frontier := i.client.LedgerApi.GetFrontierMomentum() // wrapped in withRetry
-        if dbHeight >= frontier.Height { return nil }       // caught up
+for {
+    tip := latest indexed momentum                       // wrapped in withRetry
+    frontier := LedgerApi.GetFrontierMomentum()          // wrapped in withRetry
+    if tip.Height >= frontier.Height { return }          // caught up
 
-        startHeight := dbHeight + 1
-        momentums := i.client.LedgerApi.GetMomentumsByHeight(startHeight, 100)
-        for _, m := range momentums.List {
-            if err := i.processMomentum(ctx, m); err != nil { return err }
-        }
+    for _, m := range GetMomentumsByHeight(tip.Height+1, 100) {
+        if m.Height != tip.Height+1 { return error }     // never skip a height
+        if m.PreviousHash != tip.Hash { rollbackReorg(); break }
+        processMomentum(m)                               // wrapped in withRetry
+        tip = m
     }
 }
 ```
 
 Key properties:
 
-- **Batch of 100.** The Ledger API supports `count` up to ~100 per
-  call; the indexer uses the max.
-- **Sequential momentum processing.** No parallelism inside the
-  batch — Postgres write order is monotonic-by-height, which makes
-  `MAX(height)` a reliable cursor.
-- **Cached-data refresh.** Every 1000 heights, the loop calls
-  `updateCachedData` to keep the pillar / sentinel / project cache
-  hot during long catch-up runs.
-- **Genesis edge case.** If `dbHeight == 0`, `startHeight = 1`. Genesis
-  has a special block-type (`BlockTypeGenesisReceive = 1`) handled by
-  the same `processMomentum` code path.
+- **Batches of 100**, processed one momentum at a time and in order, which
+  makes `MAX(height)` a reliable cursor.
+- **Every momentum must build on the stored tip.** Height and previous hash
+  are both checked before anything is written.
+- **Genesis.** An empty database starts at height 1. Genesis has its own block
+  type (`BlockTypeGenesisReceive = 1`) and uses the same code path.
+- **Cached data** (sentinels, projects, bridge) is refreshed by its own loops,
+  not by the catch-up.
 
-## Subscription mode
+## Chain reorganizations
 
-```go
-func (i *Indexer) runSubscriptionLoop(ctx context.Context) error {
-    for {
-        err := i.runSubscriptionSession(ctx)
-        if ctx.Err() != nil { return ctx.Err() }
-        i.logger.Warn("subscription ended; catch-up + resubscribe", zap.Error(err))
-        i.sync(ctx)              // catch up before resubscribing
-    }
-}
-```
+A Zenon node can replace its most recent momentums, up to 30 of them, when it
+switches to a stronger branch. `catchUp` notices because the next momentum does
+not build on the stored tip. `rollbackReorg`
+([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
+then:
 
-Each session:
+1. Compares the last 60 stored momentums (`undoWindow`) with the node's and
+   finds the newest one both have.
+2. Calls the SQL function `rollback_momentums(height)`, which restores every
+   table the per-momentum transaction writes to its state at that height.
+3. Returns to the catch-up, which indexes the new branch.
 
-1. `client.SubscriberApi.ToMomentums(ctx)` returns a channel.
-2. The loop reads momentum events off the channel, fetches each via
-   `GetMomentumsByHeight(h, 1)`, and processes.
-3. Returns either when ctx is cancelled, when the channel closes, or
-   when a "restart subscription" signal arrives via `restartSubCh`.
+The undo data is in [`momentum_undo`](../schema/momentum_undo.md). It is
+recorded only for momentums within 60 of the node's frontier, so a deep initial
+sync does not pay for it.
 
-The `restartSubCh` is fed by the SDK's `OnConnectionEstablished`
-callback — after a reconnect, the current subscription is dead and
-needs to be re-created on the fresh underlying connection.
+The rollback refuses to run, and the indexer stops advancing with an error, if
+
+- the node and the database share no momentum in the last 60 heights (wrong
+  network or an unrelated fork), or
+- the undo log does not reach back far enough. That can happen if the stored
+  tip was already on an abandoned branch when migration 019 was installed. The
+  fix is a reindex.
+
+Clients of the [streaming API](../api/index.md) see the affected heights again,
+with new hashes.
+
+## Subscription session
+
+`runSubscriptionLoop` runs one `runSubscriptionSession` after another, with a
+`sync` in between. A session subscribes with
+`SubscriberApi.ToMomentums`, runs `catchUp`, and waits for the next event or
+poll. It ends when:
+
+- the context is cancelled;
+- the subscription reports an error or its channel closes;
+- a restart signal arrives on `restartSubCh`;
+- `catchUp` fails after its retries.
 
 ## Reconnect handling
 
-The SDK owns the WebSocket lifecycle. Two callbacks are wired in
-`Indexer.Run`:
+The SDK owns the WebSocket lifecycle. Two callbacks are registered for each
+client:
 
-- `AddOnConnectionEstablishedCallback` — signals `restartSubCh` so the
-  subscription session ends and a new one starts on the fresh
-  connection.
-- `AddOnConnectionLostCallback` — logs a warning. The SDK reconnects
+- `AddOnConnectionEstablishedCallback` signals `restartSubCh`, so the session
+  ends and a new one starts on the fresh connection.
+- `AddOnConnectionLostCallback` logs a warning. The SDK reconnects
   automatically.
-
-Between callbacks, the indexer keeps trying to read from its current
-subscription channel. The catch-up sync that runs before
-re-subscription ensures no momentums are missed during the disconnect
-window.
 
 ```mermaid
 sequenceDiagram
@@ -1702,7 +1723,7 @@ sequenceDiagram
 
     Note over SDK,Sub: connection alive
     SDK->>Sub: momentum events
-    Sub->>Sub: processMomentum
+    Sub->>Sub: catchUp
 
     Note over SDK: connection lost
     SDK->>SDK: reconnect
@@ -1725,11 +1746,10 @@ wraps RPC + DB calls in the catch-up loop:
 - Returns `fmt.Errorf("%s failed after %d attempts: %w", label,
   attempts, lastErr)` on giveup.
 
-Wrapped sites: `GetLatestHeight`, `GetFrontierMomentum`,
-`GetMomentumsByHeight`. Per-block calls inside `processMomentum`
-(`GetAccountBlockByHash`, `GetAccountInfoByAddress`) are not wrapped
-— they're fast enough that a per-call retry adds latency without
-helping much; the per-momentum rollback handles their failure modes.
+Wrapped sites: loading the stored tip, `GetFrontierMomentum`,
+`GetMomentumsByHeight` and `processMomentum` as a whole. The RPC calls inside
+`processMomentum` are not wrapped individually: any failure fails the momentum,
+nothing is written, and the momentum is retried.
 
 ## Backfill
 
@@ -1742,7 +1762,9 @@ Two parallel paths for filling gaps in `momentums`:
 
 The backfill query identifies both "missing height" gaps and
 "incomplete momentum" rows (`tx_count > 0 AND actual_account_blocks <
-tx_count`). See [`docs/operations/backfill.md`](../operations/backfill.md).
+tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
+that cannot be repaired are logged, and the backfill then returns an error. See
+[`docs/operations/backfill.md`](../operations/backfill.md).
 
 ## What can go wrong
 
@@ -1752,6 +1774,8 @@ tx_count`). See [`docs/operations/backfill.md`](../operations/backfill.md).
 - **Per-momentum batch failure.** Transaction rolls back, sync retries
   the height. If the same height keeps failing, the data is genuinely
   bad — open an issue.
+- **The node switched branches.** Handled automatically; see
+  [Chain reorganizations](#chain-reorganizations).
 - **DB connection pool exhaustion.** Goroutines acquire connections;
   if `pool_size` is too small under load, ops time out. See
   [`docs/operations/failure-modes.md`](../operations/failure-modes.md).
@@ -1995,8 +2019,8 @@ package docstring.
 
 | File | Contents |
 |---|---|
-| [`models.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/models.go) | All 30 schema-mirror structs + `RewardType` enum + `NewTxData`. |
-| [`constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go) | Embedded contract addresses, special addresses, ZTS standards, chain constants (`MomentumBlockTimeSec`, `FusionExpirationTime`, …). Also `IsEmbeddedContract` and `EmbeddedContractAddresses()`. |
+| [`models.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/models.go) | The schema-mirror structs + `RewardType` enum + `NewTxData`. |
+| [`constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go) | Embedded contract addresses, special addresses, ZTS standards, chain constants (`GenesisMomentumTime`, `FusionExpirationBlocks`). Also `IsEmbeddedContract` and `EmbeddedContractAddresses()`. |
 
 ## Structs
 
@@ -2031,10 +2055,10 @@ The `String()` method is also defined for log-friendly rendering.
 
 | Group | Constants |
 |---|---|
-| Embedded contract addresses | `PlasmaAddress`, `PillarAddress`, `TokenAddress`, `SentinelAddress`, `StakeAddress`, `AcceleratorAddress`, `SwapAddress`, `LiquidityAddress`, `BridgeAddress`, `HtlcAddress`, `SporkAddress` |
+| Embedded contract addresses | `PlasmaAddress`, `PillarAddress`, `TokenAddress`, `SentinelAddress`, `StakeAddress`, `AcceleratorAddress`, `SwapAddress`, `LiquidityAddress`, `BridgeAddress`, `HtlcAddress`, `PtlcAddress`, `SporkAddress` |
 | Special addresses | `EmptyAddress`, `LiquidityTreasuryAddress` |
 | Token standards | `EmptyTokenStandard`, `ZnnTokenStandard`, `QsrTokenStandard` |
-| Chain constants | `GenesisMomentumTime`, `MomentumBlockTimeSec`, `FusionExpirationTime`, `FusionExpirationBlocks` |
+| Chain constants | `GenesisMomentumTime`, `FusionExpirationBlocks` |
 | Thresholds | (defined in `internal/indexer/processor.go`: `genesisBalanceUpdateThreshold`) |
 
 See [`docs/reference/addresses.md`](../reference/addresses.md) for the
@@ -2448,6 +2472,15 @@ for the full walkthrough.
 | `ZNND_GIT_REF` | `master` | go-zenon git tag/branch/commit the `znnd` image builds from. Pin to a release tag for reproducible builds. |
 | `ZNND_BOOTSTRAP_URL` | — | Public snapshot zip URL. The sibling `.hash` URL (same path, `.hash` extension) must contain the sha256. Empty = skip snapshot install and sync znnd from genesis. |
 | `ZNND_FORCE_BOOTSTRAP` | `false` | Force the bootstrap to run even if `/data/nom` already exists. Existing chain-data dirs are moved aside with a timestamp suffix (not deleted). Set true for a one-shot re-bootstrap, then unset. |
+
+The `local-node-v1` profile runs a go-zenon-v1 node instead:
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZNND_V1_GIT_REF` | `dev` | go-zenon-v1 git tag/branch/commit the `znnd-v1` image builds from. Follows `dev` until it is merged to `main`. |
+
+With that profile, set `NODE_URL_WS=ws://znnd-v1:35998`. See
+[Running go-zenon-v1](../operations/znnd-bootstrap.md#running-go-zenon-v1).
 
 When the local-node profile is active, set `NODE_URL_WS=ws://znnd:35998`
 in `.env` so the indexer container resolves znnd by docker-network
@@ -3415,9 +3448,8 @@ How to get a local checkout building and tests running.
 
 ## Prerequisites
 
-- Go **1.25+**. `go.mod` declares 1.25 (the prometheus + kin-openapi
-  upgrades pulled the floor up from 1.24); older toolchains will
-  refuse to compile.
+- Go **1.26+**. `go.mod` declares 1.26 because `znn-sdk-go` v0.6.0
+  requires it; older toolchains will refuse to compile.
 - A working C toolchain. CGO is required for `secp256k1`:
     - macOS: Xcode command-line tools (`xcode-select --install`).
     - Linux: `gcc` + `libc-dev` (usually `apt install build-essential`).
@@ -3667,7 +3699,10 @@ This shape is what lands in
 3. Try the **Common** ABI first — methods like `CollectReward`,
    `WithdrawQsr` live there.
 4. On miss, switch on `ToAddress` to pick the contract-specific ABI
-   (`embedded.Plasma`, `embedded.Pillar`, `embedded.Token`, etc.).
+   (`embedded.Plasma`, `embedded.Pillar`, `embedded.Token`, etc.). The SDK
+   does not ship the go-zenon-v1 additions, so
+   [`internal/indexer/ptlc.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/ptlc.go)
+   defines the PTLC ABI and Plasma's `SetVariables`.
 5. `tryDecodeFromAbi(data, abi)` walks the ABI's function entries:
     - Match the first 4 bytes of `data` against the entry's
       `EncodeSignature()[:4]`.
@@ -3701,8 +3736,8 @@ the rest of the schema expects.
 For Pillar contract methods that take a `name` input (`Register`,
 `RegisterLegacy`, `UpdatePillar`, `Revoke`, `Delegate`), the
 processAccountBlocks pre-pass injects a synthetic `pillarOwner` key
-into `txData.Inputs` by looking up the cached `pillarNameToOwner` map.
-This avoids re-doing the map lookup in the handler.
+into `txData.Inputs`, using `resolvePillarOwner` (`pillar_updates` as of that
+height, then the cached pillar map).
 
 ## SDK accelerator types issue
 
@@ -3750,8 +3785,8 @@ Only individual votes are indexed in real time.
 ## Per-method write effects
 
 - **VoteByName**
-    - Resolves the voter via `getPillarOwnerAddress(name)` from the
-      cached pillar map; falls back to the paired send block's address.
+    - Resolves the voter via `resolvePillarOwner(name, height)`; falls back
+      to the paired send block's address, with a warning.
     - Resolves the proposal: tries
       `ProjectRepository.GetIDFromVotingID(id)` first; if that misses,
       `ProjectPhaseRepository.GetProjectAndPhaseIDFromVotingID(id)` for
@@ -3759,8 +3794,14 @@ Only individual votes are indexed in real time.
     - `votes`: `InsertBatch` upserts on `(voter_address, voting_id)` per
       migration 006's unique constraint.
 - **VoteByProdAddress**
-    - Same resolution path but the voter is the paired send block's
-      address directly (no name lookup).
+    - Same path, but the sender is the pillar's producer address, which
+      `getPillarInfoForProducer` resolves to the pillar's owner. The contract
+      keeps one vote per pillar whichever method cast it, and so does this
+      table.
+
+A vote whose project or phase is not known yet is stored with an empty
+`project_id`. `VoteRepository.LinkUnresolved` fills it in after the next
+cached-data refresh.
 
 ## Special computation
 
@@ -3861,9 +3902,10 @@ Postgres transactions.
 ## High level
 
 1. **Receive a momentum.** The indexer subscribes to
-   `SubscriberApi.ToMomentums`. On each momentum, plus during catch-up
-   sync, it calls `LedgerApi.GetMomentumsByHeight` to fetch the
-   block with its full account-block content.
+   `SubscriberApi.ToMomentums` and treats each event as a wake-up. It then
+   calls `LedgerApi.GetMomentumsByHeight` for everything after its stored tip
+   and checks that each momentum builds on the previous one. See
+   [Sync and recovery](../architecture/sync-and-recovery.md).
 2. **Build a pgx batch.** `processMomentum` in
    [`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go)
    creates a `pgx.Batch` and queues every write for the momentum.
@@ -3903,16 +3945,47 @@ switches on the embedded contract address and routes to one of:
 | Plasma | `indexPlasmaContract` | [plasma-contract.md](plasma-contract.md) |
 | Accelerator | `indexAcceleratorContract` | [accelerator-contract.md](accelerator-contract.md) |
 | Token | `indexTokenContract` | [token-contract.md](token-contract.md) |
+| HTLC | `indexHtlcContract` | [htlcs](../schema/htlcs.md#write-path) |
+| PTLC | `indexPtlcContract` | [ptlcs](../schema/ptlcs.md#write-path) |
+| Swap | `indexSwapContract` | [swap_retrievals](../schema/swap_retrievals.md) |
 | Liquidity | (reward-only — no method handler) | [liquidity-contract.md](liquidity-contract.md) |
 | Bridge | `updateBridgeWrapRequests` / `updateBridgeUnwrapRequests` | [bridge-contract.md](bridge-contract.md) |
 
 Each handler matches on the decoded `txData.Method` and performs the
-appropriate batched writes.
+appropriate batched writes. Spork calls are decoded into
+[`account_blocks`](../schema/account_blocks.md) but have no handler.
+
+## Rejected calls
+
+A contract answers every call with a contract-receive block, including the calls
+it refuses. The block's `data` holds the outcome as a big-endian 64-bit number:
+`1` for success, `2` for a refused call, whose funds are sent back. go-zenon and
+go-zenon-v1 both do this.
+
+`processAccountBlocks` checks this with `contractCallFailed` and does not run
+the handler for a refused call. The blocks themselves are still in
+[`account_blocks`](../schema/account_blocks.md). To list refused calls:
+
+```sql
+SELECT s.hash, s.address, s.method, r.momentum_height
+FROM account_blocks r
+JOIN account_blocks s ON s.hash = r.paired_account_block
+WHERE r.block_type = 5 AND r.data = '0000000000000002';
+```
+
+## Time as the contract sees it
+
+A contract does not see the momentum that will include its block. It sees the
+one the block **acknowledges**, normally one earlier. Stake and sentinel times
+and fusion expiry are therefore taken from the acknowledged momentum, so they
+match what the node reports.
 
 ## Cross-cutting helpers
 
-- **`getPillarOwnerAddress(name)`** — looks up the owner from the cached
-  pillar map (populated by `updateCachedData`).
+- **`resolvePillarOwner(name, height)`** — owner of a pillar name: first from
+  [`pillar_updates`](../schema/pillar_updates.md) as of that height, then from
+  the cached pillar map.
+- **`contractTime(block)`** — timestamp of the momentum the block acknowledges.
 - **`getPillarInfoForProducer(producer, height)`** — historical resolution
   of (producer → owner, name) via
   [`pillar_updates`](../schema/pillar_updates.md), falling back to the
@@ -3924,8 +3997,8 @@ appropriate batched writes.
 
 ## Reward classification
 
-Reward indexing is its own subsystem because the BlockType-based
-detection bug history made it the most fragile area of the indexer. See
+Reward indexing is its own subsystem because a reward can only be recognized by
+following the chain of calls that paid it. See
 [`rewards.md`](rewards.md) for the full story.
 
 ## Idempotency
@@ -3939,8 +4012,9 @@ Every per-contract write uses one of three patterns:
 - Additive `amount = existing + EXCLUDED` (counters in
   [`cumulative_rewards`](../schema/cumulative_rewards.md))
 
-The first two are safe to retry; the third is **only** safe inside the
-original transaction, because retrying after the contributing
+The `momentums` row itself is a plain `INSERT`, so a height can only be indexed
+once. The first two patterns are safe to retry; the third is **only** safe inside
+the original transaction, because retrying after the contributing
 event-keyed row was committed would double-count. See
 [`schema/conventions.md`](../schema/conventions.md#batch-writes-and-idempotency).
 
@@ -4024,8 +4098,8 @@ Handler dispatch lives in `indexPillarContract` in
 
 | Method | Inputs (decoded) | Triggers |
 |---|---|---|
-| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`; if a descendant burn is present, record `slot_cost_qsr` + `spawn_timestamp` on the new `pillars` row. |
-| `UpdatePillar` | `name`, `producerAddress`, `rewardAddress`, plus `pillarOwner` (enriched by the caller) | Insert into `pillar_updates`. |
+| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` and the `slot_cost_qsr` burned by the descendant call. |
+| `UpdatePillar` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`. |
 | `Delegate` | `name` (the pillar's name) | Update `accounts.delegate` + `delegation_start_timestamp`; close any open row in `delegations`; open a new row. |
 | `Undelegate` | (none) | Clear `accounts.delegate`; close the open `delegations` row. |
 | `Revoke` | `name` | Set `pillars.is_revoked = true` and `revoke_timestamp`, preserving the rest of the row's fields. |
@@ -4034,18 +4108,18 @@ Handler dispatch lives in `indexPillarContract` in
 
 - **Register / RegisterLegacy**
     - `pillar_updates`: append a row with the owner from `block.PairedAccountBlock.Address`.
-    - `pillars`: `UpdateSpawnInfoBatch` (only if the descendant burn to the Token contract is detected) sets `spawn_timestamp` and `slot_cost_qsr`. The actual pillar row appears on the next `updateCachedData` tick.
+    - `pillars`: `InsertRegisteredBatch` writes the row, so votes, delegations and momentums in the same or following momentums can resolve the new pillar. Rank, weight and the rest arrive on the next `updateCachedData` tick.
 - **UpdatePillar**
-    - `pillar_updates`: append a row using the `pillarOwner` input enriched by `processAccountBlocks` (looked up via the cached `pillarNameToOwner` map for the supplied `name`).
+    - `pillar_updates`: append a row. The owner is the sender of the call, because the contract accepts `UpdatePillar` only from the pillar's owner.
 - **Delegate**
-    - Looks up the target pillar's owner via `getPillarOwnerAddress(name)`.
+    - Looks up the target pillar's owner via `resolvePillarOwner(name, height)`: first `pillar_updates` as of that height, then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
     - `accounts.delegate` / `delegation_start_timestamp`: updated for the delegator (`block.PairedAccountBlock.Address`).
     - `delegations`: `CloseActiveBatch(delegator, ts)` + `OpenBatch(delegator, pillar_owner, ts)`.
 - **Undelegate**
     - `accounts.delegate`: cleared to `''`, `delegation_start_timestamp` reset to 0.
     - `delegations`: `CloseActiveBatch(delegator, ts)` only.
 - **Revoke**
-    - `pillars`: `SetAsRevokedBatch(owner, name, ts)` — see
+    - `pillars`: `SetAsRevokedBatch(owner, name, ts)`, only if the row holds that name — see
       [`schema/pillars.md`](../schema/pillars.md) for the preserved-fields
       contract.
 
@@ -4092,10 +4166,10 @@ Handler: `indexPlasmaContract` in `embedded.go`.
     - `beneficiary` is the `address` input if present, else the paired
       send block's sender.
     - `qsr_amount` is the paired send block's `Amount`.
-    - `expiration_height = momentum_height + FusionExpirationBlocks`
-      (constant from
-      [`internal/models/constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go),
-      approximately 360 blocks for a 1-hour window).
+    - `expiration_height` = height of the momentum the contract block
+      acknowledged + `FusionExpirationBlocks` (3600, about 10 hours; from
+      [`internal/models/constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go)).
+      This is the value the contract stores.
     - `cancel_id` from `getFusionCancelID(id)` — ABI roundtrip on the
       Plasma contract's `CancelFuse(id)` signature.
 - **CancelFuse**
@@ -4109,9 +4183,8 @@ Handler: `indexPlasmaContract` in `embedded.go`.
 `embedded.Plasma.EncodeFunction("CancelFuse", …)` instead of the Stake
 ABI.
 
-`expiration_height` is **approximate**, computed from a fixed
-seconds-per-block constant. The contract's actual expiry enforcement is
-authoritative; this column is a UI hint.
+`SetVariables`, added by go-zenon-v1's Dynamic Plasma spork, is decoded into
+[`account_blocks`](../schema/account_blocks.md) but has no handler.
 
 ## Tests
 
@@ -4127,38 +4200,43 @@ title: Rewards classification and aggregation
 
 # Rewards classification and aggregation
 
-Reward indexing is the most subtle piece of the per-block pipeline. It
-has its own subsystem because the BlockType-based detection bug history
-made it the most fragile area of the indexer.
+Reward indexing is the most subtle piece of the per-block pipeline, because
+no block says "this is a reward". The indexer has to follow the chain of calls
+that produced a payment.
+
+## How a reward is paid
+
+Reward contracts never send ZNN or QSR to a claimant themselves. A claim
+creates this chain:
+
+1. The user sends `CollectReward` to the pillar, sentinel, stake or liquidity
+   contract.
+2. That contract receives it and, as a descendant block, sends `Token.Mint` to
+   the token contract.
+3. The token contract receives the `Mint` and, as a descendant block, sends the
+   minted tokens to the user.
+4. The user receives them.
+
+A **direct** send from a reward contract to a user is something else: the
+user's own funds coming back (a cancelled stake, a QSR withdrawal, a refused
+registration). It is not a reward and is not recorded as one.
 
 ## Detection
 
 In `processAccountBlocks`
 ([`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go)),
-after a block is inserted, two checks run:
+every `UserReceive` block (type 3) with a paired send is checked:
 
-```go
-if block.PairedAccountBlock != nil && block.BlockType == utils.BlockTypeUserReceive {
-    if block.PairedAccountBlock.Address == LiquidityTreasuryAddress {
-        i.indexLiquidityReward(batch, block, m)
-    } else if block.PairedAccountBlock.BlockType == utils.BlockTypeContractSend &&
-              block.ToAddress == EmptyAddress &&
-              block.TokenStandard == EmptyTokenStandard {
-        i.indexReceivedReward(ctx, batch, block, m)
-    }
-}
-```
+- If the send came from `LiquidityTreasuryAddress`, `indexLiquidityReward`
+  records it.
+- Otherwise `indexReceivedReward` records it if the send came from the token
+  contract, pays ZNN or QSR, and `AccountBlockRepository.GetRewardSource` can
+  walk the chain above back to a `CollectReward` call. The reward contract it
+  finds becomes `source_address`.
 
-Translation: the block we're processing must be a `UserReceive` (3),
-paired with either:
-
-- a treasury send (liquidity reward), or
-- a `ContractSend` (4) **from an embedded reward source**, with the
-  receive itself having `to_address = EmptyAddress` and
-  `token_standard = EmptyTokenStandard`.
-
-The second clause is what historically broke — see
-[`docs/reference/known-issues.md`](../reference/known-issues.md).
+The walk uses `account_blocks`, so the claim must already be indexed. It always
+is during normal sync, because heights are indexed in order. After filling old
+gaps with a backfill, rebuild the reward tables (see below).
 
 ## Classification (`classifyReward`)
 
@@ -4192,13 +4270,11 @@ Two writes per classified reward, in
 1. **`InsertRewardTransactionBatch`** — `INSERT … ON CONFLICT (hash) DO
    NOTHING` into [`reward_transactions`](../schema/reward_transactions.md).
 2. **`UpdateCumulativeRewardsBatch`** — additive upsert into
-   [`cumulative_rewards`](../schema/cumulative_rewards.md). In the live
-   indexer this is queued unconditionally in the same momentum batch.
-   The one-shot backfill script is more defensive: it checks
-   `RowsAffected()` on `reward_transactions` and skips the cumulative
-   update when the event row already exists.
+   [`cumulative_rewards`](../schema/cumulative_rewards.md), in the same
+   momentum transaction.
 
-This two-step is critical for idempotency. See
+Because a momentum is committed whole and never indexed twice, the running
+total stays in step with the event rows. See
 [`schema/conventions.md`](../schema/conventions.md#batch-writes-and-idempotency).
 
 ## Liquidity rewards
@@ -4206,23 +4282,20 @@ This two-step is critical for idempotency. See
 `indexLiquidityReward` is structurally identical but skips
 `classifyReward` — the type is hardcoded as `RewardTypeLiquidity`.
 
-## Historical reward bug
+## Rebuilding
 
-For most of the indexer's lifetime, the reward-detection branch was
-silently broken because the code used literal `BlockType` ints from
-the Dart port that didn't match the Go SDK's enum values:
+`RewardRepository.Rebuild` empties both tables and derives them again from
+`account_blocks` in one transaction, with the same rules as live indexing.
+[`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
+runs it. Stop the indexer first.
 
-- Pre-fix: `block.BlockType == 4 && block.PairedAccountBlock.BlockType == 6`
-- Post-fix: `block.BlockType == BlockTypeUserReceive (3) && block.PairedAccountBlock.BlockType == BlockTypeContractSend (4)`
-
-The fix is in migration timeline; the historical-data backfill lives at
-[`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
-Run it once against any DB that has pre-fix data; thereafter the live
-indexer keeps the tables current.
+Run it once on any database written before migration 017. Earlier releases
+looked for direct sends from the reward contracts, so they missed the minted
+rewards and recorded refunds in their place.
 
 ## Tests
 
-- [`internal/indexer/rewards_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/rewards_test.go) — unit tests for `determineRewardType`.
+- [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go) — reward detection, refunds and `Rebuild` on a full `CollectReward` chain.
 - [`internal/repository/integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/integration_test.go) — `TestIntegration_Reward_CumulativeRewardsAccumulates` for the additive aggregation.
 - [`internal/repository/integration_new_tables_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/integration_new_tables_test.go) — `TestIntegration_Pillar_IsWithdrawAddress` covers the lookup that drives the pillar/delegation split.
 
@@ -4243,14 +4316,18 @@ title: Sentinel contract
 
 | Method | Inputs | Triggers |
 |---|---|---|
+| `Register` | (none) | Insert the paired sender into `sentinels`. |
 | `Revoke` | (none) | Set `sentinels.active = false` for the paired sender. |
 
-New sentinel registrations are picked up by the cached-data sync
-(`SentinelApi.GetAllActive`) on its 5-minute cadence, not by a per-block
-handler. Only revocations have an explicit event handler.
+The cached-data sync (`SentinelApi.GetAllActive`) refreshes
+`is_revocable` and `revoke_cooldown` every 5 minutes.
 
 ## Per-method write effects
 
+- **Register**
+    - `sentinels`: `InsertRegisteredBatch(owner, ts)`, where `ts` is the
+      timestamp of the momentum the contract block acknowledged. Does nothing
+      if the row already exists.
 - **Revoke**
     - `sentinels`: `SetInactiveBatch(owner)` flips `active` to false.
 
@@ -4260,8 +4337,7 @@ None.
 
 ## Tests
 
-No dedicated unit tests. Sentinel registration is exercised via the
-cached-data sync path; revocations are integration-level.
+- [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go) — `TestIntegration_ContractStateMatchesNode` covers registration.
 
 ## Notes
 
@@ -4298,7 +4374,9 @@ Handler: `indexStakeContract` in `embedded.go`.
     - `duration_in_sec` is parsed from the decoded `durationInSec` input
       (defaults to 0 on parse error).
     - `znn_amount` is the paired send block's `Amount`.
-    - `expiration_timestamp = momentum_timestamp + duration_in_sec`.
+    - `start_timestamp` is the timestamp of the momentum the contract block
+      acknowledged (`contractTime`), because that is the time the contract
+      sees. `expiration_timestamp = start_timestamp + duration_in_sec`.
     - `cancel_id` is computed via `getStakeCancelID(stakeID)` — ABI-encode
       `Cancel(id)` against the Stake contract and read back the first
       parameter.
@@ -4344,8 +4422,8 @@ Handler: `indexTokenContract` in `embedded.go`.
 | Method | Inputs | Triggers |
 |---|---|---|
 | `Mint` | `tokenStandard`, `amount`, `receiveAddress` | Insert into [`token_mints`](../schema/token_mints.md). |
-| `Burn` | (none) | Insert into [`token_burns`](../schema/token_burns.md); update `tokens.total_burned`. |
-| `UpdateToken` | `tokenStandard`, `owner`, `isMintable`, `isBurnable` | Set `tokens.last_update_timestamp`. |
+| `Burn` | (none) | Insert into [`token_burns`](../schema/token_burns.md); update `tokens.total_burned`; refresh the token row from the node. |
+| `UpdateToken` | `tokenStandard`, `owner`, `isMintable`, `isBurnable` | Set `tokens.last_update_timestamp`; refresh the token row from the node. |
 
 Token registration (`Issue`) is captured indirectly: `processAccountBlocks`
 upserts a [`tokens`](../schema/tokens.md) row whenever a block carries a
@@ -4373,6 +4451,11 @@ upserts a [`tokens`](../schema/tokens.md) row whenever a block carries a
     - `tokens.last_update_timestamp`: bumped via
       `UpdateLastUpdateTimestampBatch`.
 
+After an accepted `Burn` or `UpdateToken`, `processAccountBlocks` also calls
+`refreshToken`. It reads the token with `TokenApi.GetByZts` and upserts supply,
+owner and flags. Neither call moves the token, so no block in the momentum
+carries its new `TokenInfo`.
+
 ## Special computation
 
 None — every value comes from either the decoded inputs or the paired
@@ -4388,8 +4471,9 @@ send block.
 `token_mints.issuer` is the **direct** caller of `Mint`. For
 embedded-contract reward mints this is the reward source (Pillar,
 Sentinel, Stake, or Liquidity contract address). For owner-initiated
-mints it's the token owner. The reward classifier in
-[`rewards.md`](rewards.md) reads `issuer` to attribute rewards.
+mints it's the token owner. The reward detection in
+[`rewards.md`](rewards.md) follows the same `Mint` call to find a reward's
+source.
 
 
 === docs/mcp/index.md ===
@@ -5217,6 +5301,50 @@ Distinct from the older `first_active_at` / `last_active_at` pair
 height). `tx_count` matches `pagination.total` from
 `/api/v1/accounts/{address}/transactions`.
 
+## 013 — `indexer_sync_status`
+
+Adds `indexer_sync_status`, a single row the sync watchdog keeps current: the
+database's height, the node's frontier and target, the resulting drift, the
+active node, and any failover. Lets the API answer "is the indexer healthy?"
+without asking the node.
+
+## 014 — `htlcs`
+
+Adds [`htlcs`](../schema/htlcs.md), one row per hash-time-locked contract from
+creation to unlock or reclaim.
+
+## 015 — `swap`
+
+Adds [`swap_retrievals`](../schema/swap_retrievals.md) (one row per genesis-swap
+claim) and [`swap_assets`](../schema/swap_assets.md) (what is still unclaimed).
+
+## 016 — `bridge_time_challenges`
+
+Adds [`bridge_time_challenges`](../schema/bridge_time_challenges.md), the bridge
+changes that are waiting out their security delay.
+
+## 017 — `ptlcs`
+
+Adds [`ptlcs`](../schema/ptlcs.md) for the point-time-locked contract that
+go-zenon-v1 introduces. Stays empty on networks without the PTLC spork.
+
+## 018 — `fix_fusion_expiration`
+
+Corrects [`fusions.expiration_height`](../schema/fusions.md). The indexer had
+stored `momentum_height + 360`, but the protocol locks a fusion for 3600
+momentums, counted from the momentum before the one that includes it. Existing
+rows become `momentum_height + 3599`.
+
+## 019 — `momentum_undo`
+
+Adds [`momentum_undo`](../schema/momentum_undo.md), a trigger on every table the
+per-momentum transaction writes, and the function `rollback_momentums(height)`.
+Before this, a chain reorganization left the abandoned momentums in the database
+and the new branch was indexed on top of them.
+
+The triggers do nothing unless the indexer turns them on for a transaction,
+which it does only for momentums near the node's frontier.
+
 ## What's next
 
 No migration is currently in flight. The next likely candidates,
@@ -5375,11 +5503,16 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
 ```
 
 Use when: you want to fill gaps **while** the indexer keeps syncing
-new blocks. Both processes share the DB; conflicting inserts use the
-same `ON CONFLICT (height) DO NOTHING` so neither corrupts the other.
+new blocks. Both processes share the DB. The backfill only handles heights
+below the stored maximum, and a height that is already stored cannot be inserted
+twice, so neither corrupts the other.
 
 The tool delegates to `indexer.Backfill` so the gap-finding query and
-processing path are shared with `BACKFILL_ON_STARTUP`.
+processing path are shared with `BACKFILL_ON_STARTUP`. It exits with an error if
+some heights could not be repaired; the log names them.
+
+After filling gaps, run `scripts/backfill-rewards` (below). A reward whose claim
+was in a gap is not recognized while the later block is indexed.
 
 ## 3. One-shot scripts for specific data
 
@@ -5389,9 +5522,11 @@ re-running:
 
 | Script | Purpose |
 |---|---|
-| [`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) | Re-derives `reward_transactions` + `cumulative_rewards` from `account_blocks` using the corrected BlockType pattern. Idempotent. Run once on a DB that has pre-fix history. |
-| [`scripts/repair-votes/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) | Re-decodes votes from `account_blocks.data` using a known-good SDK. Drops + reinserts. |
+| [`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) | Rebuilds `reward_transactions` + `cumulative_rewards` from `account_blocks`, replacing their contents. Safe to repeat. Run once on a DB written before migration 017. |
+| [`scripts/repair-votes/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) | Rebuilds `votes` from `account_blocks`: leaves out rejected votes and stores each vote under the pillar's owner address. Run once on a DB written before migration 017. |
 | [`scripts/phase-outreach/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/phase-outreach) | Operational query helper, not strictly a backfill. |
+
+Stop the indexer before running either of the first two.
 
 Each script reads the same env vars as the indexer
 (`DATABASE_PASSWORD`, etc.); see the script's source for any
@@ -5428,9 +5563,30 @@ WHERE m.tx_count > 0 AND COALESCE(ab.actual_txs, 0) < m.tx_count;
 - Repopulate `balances` for past heights. Balance updates skip
   high-tx-count momentums by design (see
   [`schema/balances.md`](../schema/balances.md)).
-- Fix data that's downstream of a known bug (e.g., pre-classification
-  reward type splits). Those need a dedicated script —
-  `backfill-rewards` is the prototype to copy.
+- Fix data that's downstream of a known bug. Rewards and votes have the scripts
+  above; for the rest, see
+  [Reindexing](#reindexing).
+
+## Reindexing
+
+Some errors in databases written before migration 017 can only be fixed by
+indexing the chain again. [Known issues](../reference/known-issues.md#databases-written-before-migration-017)
+lists them. To reindex:
+
+1. Back up the database.
+2. Stop the indexer.
+3. Create a new, empty database and point the indexer at it. With the compose
+   stack:
+
+    ```bash
+    docker exec nom-indexer-postgres createdb -U postgres nom_indexer_v2
+    # then set POSTGRES_DB=nom_indexer_v2 in .env
+    docker compose up -d indexer
+    ```
+
+    It applies the migrations and syncs from height 1.
+4. Switch the API and MCP servers to the new database when it has caught up,
+   then drop the old one.
 
 
 === docs/operations/backup-restore.md ===
@@ -5633,7 +5789,7 @@ settings (`MCP_JWT_SECRET`, `MCP_PORT`, `MCP_METRICS_PORT`,
 
 The indexer `Dockerfile` is multi-stage:
 
-- **Stage 1** — `golang:1.25-alpine` with CGO toolchain (`gcc musl-dev`)
+- **Stage 1** — `golang:1.26-alpine` with CGO toolchain (`gcc musl-dev`)
   for secp256k1. `go mod tidy && go build -o /app/indexer ./cmd/indexer`.
 - **Stage 2** — `alpine:3.19` runtime with `ca-certificates` + `tzdata`.
   Runs as non-root user `indexer:1000`.
@@ -5724,6 +5880,26 @@ restarted, or the connection went stale.
 on every connection-established callback. If a subscription is wedged
 without the SDK noticing (rare), restart the indexer container.
 
+The indexer also asks the node for its frontier every 30 seconds, so a silent
+subscription only delays new momentums by that long.
+
+## Chain reorganization
+
+**Symptom:** A WARN line `chain reorganization: rolled back orphaned
+momentums`, and `MAX(momentums.height)` briefly goes down.
+
+**Cause:** The node switched to a stronger branch. This is normal for the last
+few momentums.
+
+**Mitigation:** None needed. The indexer removes the abandoned momentums and
+indexes the new ones.
+
+If instead the sync stops with `node and database share no momentum in heights
+…`, the node is on another network or an unrelated fork. Check `NODE_URL_WS`. If
+it stops with `undo log covers …`, the reorganization is deeper than the undo log
+reaches, and the database has to be
+[reindexed](backfill.md#reindexing).
+
 ## Per-momentum batch failure
 
 **Symptom:** Sync stops advancing; logs show
@@ -5796,20 +5972,20 @@ miss the refresh.
 **Symptom:** `reward_transactions` table is empty or stops growing
 even though the chain is producing rewards.
 
-**Cause:** Two historical variants:
+**Cause:** One of:
 
-1. Pre-fix BlockType literals were wrong (the indexer used 4 / 6
-   instead of `BlockTypeUserReceive` / `BlockTypeContractSend` =
-   3 / 4). Fixed in code; legacy data needs the backfill.
-2. The reward source contract changed and the classifier doesn't
-   recognize it.
+1. The database was written before migration 017. Those releases did not
+   recognize most rewards. Fixed in code; existing data needs the rebuild.
+2. The claims (`CollectReward` calls) are in a height range that was missing
+   when the payouts were indexed. Fill the gap, then rebuild.
+3. A new reward contract exists that `RewardContractAddresses` does not list.
 
 **Detection:** `SELECT MAX(momentum_timestamp), reward_type, COUNT(*)
 FROM reward_transactions GROUP BY reward_type`.
 
-**Mitigation:** For (1), run
+**Mitigation:** For (1) and (2), stop the indexer and run
 [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
-For (2), inspect `classifyReward` in
+For (3), extend `RewardContractAddresses` and `classifyReward`; the latter is in
 [`internal/indexer/rewards.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/rewards.go).
 
 ## DB connection pool exhaustion
@@ -6290,31 +6466,36 @@ See [`backfill.md`](backfill.md).
 
 ## 4. Rewards missing or wrong
 
-**Symptom:** `reward_transactions` empty or only has liquidity rewards.
+**Symptom:** `reward_transactions` is empty, or only has liquidity rewards, or
+contains refunds.
 
 ```bash
 # 1. Check current state.
 docker exec nom-indexer-postgres psql -U postgres -d nom_indexer \
   -c "SELECT reward_type, COUNT(*) FROM reward_transactions GROUP BY reward_type;"
 
-# 2. If empty or pre-fix, run the backfill.
+# 2. Stop the indexer and rebuild both reward tables from account_blocks.
+docker compose stop indexer
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./scripts/backfill-rewards 2>&1 | tee rewards.log
+docker compose start indexer
 ```
 
-The script is idempotent — re-running is safe.
+The script replaces both tables in one transaction. Running it again is safe.
 
 ## 5. Vote counts wrong
 
 **Symptom:** A pillar's votes look stale or wrong.
 
 ```bash
-# Re-decode votes from account_blocks using the known-good SDK.
+# Rebuild votes from account_blocks.
+docker compose stop indexer
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./scripts/repair-votes 2>&1 | tee votes.log
+docker compose start indexer
 ```
 
-The script drops + re-inserts; takes a few minutes on a busy DB.
+The script replaces the whole table; it takes a few minutes on a busy DB.
 
 ## 6. Bridge sync failing
 
@@ -6944,6 +7125,27 @@ message and exit 0, and znnd will sync from block 0 (slow).
 - Exposes `35995/tcp+udp` on the host (P2P). RPC (35997) and WS (35998)
   stay internal to the `nom-indexer` docker network.
 
+## Running go-zenon-v1
+
+The indexer also works with
+[go-zenon-v1](https://github.com/zenon-network/go-zenon-v1), the rewritten node. It is
+a separate profile:
+
+```bash
+# In .env: NODE_URL_WS=ws://znnd-v1:35998
+docker compose --profile local-node-v1 up -d --build
+docker compose --profile local-node-v1 logs -f znnd-v1
+```
+
+- The image is built from `Dockerfile.znnd-v1`, at the git ref in
+  `ZNND_V1_GIT_REF` (default `dev`, until `dev` is merged to `main`).
+- `configs/znnd-v1.config.json` opens the RPC server to the compose network. By
+  default go-zenon-v1 listens on `127.0.0.1` only and refuses unknown host
+  names.
+- It has its own storage format, so it uses its own volume (`znnd_v1_data`) and
+  always syncs from genesis. The snapshots above do not work with it.
+- Both profiles publish P2P port 35995, so run one or the other.
+
 ## Volume layout
 
 The `znnd_data` named volume holds chain data shared between the two
@@ -7072,11 +7274,12 @@ Every constant in
 | `SentinelAddress` | `z1qxemdeddedxsentynelxxxxxxxxxxxxxwy0r2r` | Sentinel registration. Source of sentinel rewards. |
 | `StakeAddress` | `z1qxemdeddedxstakexxxxxxxxxxxxxxxxjv8v62` | Staking. Source of stake rewards. |
 | `AcceleratorAddress` | `z1qxemdeddedxaccelerat0rxxxxxxxxxxp4tk22` | Accelerator-Z (projects, phases, votes). |
-| `SwapAddress` | `z1qxemdeddedxswapxxxxxxxxxxxxxxxxxxl4yww` | Cross-token swap (not indexed today — no per-method handler). |
+| `SwapAddress` | `z1qxemdeddedxswapxxxxxxxxxxxxxxxxxxl4yww` | Legacy genesis swap (`RetrieveAssets`). |
 | `LiquidityAddress` | `z1qxemdeddedxlyquydytyxxxxxxxxxxxxflaaae` | Liquidity program. Source of liquidity rewards. |
 | `BridgeAddress` | `z1qxemdeddedxdrydgexxxxxxxxxxxxxxxmqgr0d` | Bridge wrap/unwrap. |
-| `HtlcAddress` | `z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw` | Hash time-locked contracts (not indexed today). |
-| `SporkAddress` | `z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48` | Spork governance (not indexed today). |
+| `HtlcAddress` | `z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw` | Hash-time-locked contracts. |
+| `PtlcAddress` | `z1qxemdeddedxptlcxxxxxxxxxxxxxxxxx6lqady` | Point-time-locked contracts (go-zenon-v1). |
+| `SporkAddress` | `z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48` | Spork governance. Calls are decoded, but there is no handler. |
 
 ## Special addresses
 
@@ -7098,9 +7301,7 @@ Every constant in
 | Constant | Value | Meaning |
 |---|---|---|
 | `GenesisMomentumTime` | `1637755210` (Nov 24, 2021) | Unix timestamp of genesis. |
-| `MomentumBlockTimeSec` | `10` | Target seconds-per-block. |
-| `FusionExpirationTime` | `3600` (1 hour) | Wall-clock window before a fusion becomes cancellable. |
-| `FusionExpirationBlocks` | `360` | Same window expressed as blocks (`3600 / 10`). |
+| `FusionExpirationBlocks` | `3600` | Momentums a fusion stays locked (about 10 hours). |
 
 ## Block types
 
@@ -7116,14 +7317,11 @@ not from this repo's constants:
 | `BlockTypeContractSend` | 4 | Contract-initiated send (e.g., reward mint). |
 | `BlockTypeContractReceive` | 5 | Contract-initiated receive. |
 
-These were the source of a historical indexing bug — see
-[`known-issues.md`](known-issues.md).
-
 ## Helpers
 
 | Function | Returns |
 |---|---|
-| `models.EmbeddedContractAddresses()` | All 11 embedded contract addresses as a slice. |
+| `models.EmbeddedContractAddresses()` | All 12 embedded contract addresses as a slice. |
 | `models.IsEmbeddedContract(addr)` | `true` if `addr` matches any embedded contract. Used by the decoder to decide whether to attempt ABI decoding. |
 
 
@@ -7565,26 +7763,53 @@ sends/receives) remain accurate.
 **Mitigation:** None today. See
 [`schema/balances.md`](../schema/balances.md).
 
-## Reward indexing pre-fix BlockType bug
+## Databases written before migration 017
 
-**What:** For most of the indexer's lifetime, the reward-detection
-branch used literal BlockType ints (`4` for "UserReceive", `6` for
-"ContractSend") that didn't match the SDK's enum values. The branch
-never fired; `reward_transactions` for non-liquidity rewards was
-empty.
+**What:** Earlier releases stored some data wrongly. The current code is
+correct, but upgrading does not repair every existing row.
 
-**Why:** The Dart port translated `BlockTypeEnum.userReceive.index`
-incorrectly because the Dart enum positions differ from the Go SDK
-constants.
+| Wrong data | Repair |
+|---|---|
+| `fusions.expiration_height` was `momentum_height + 360` | Migration 018, automatic |
+| `votes` without a `project_id` | Automatic, at the next cached-data refresh |
+| Active `pillars` marked revoked by a refused `Revoke` | Automatic, at the next cached-data refresh |
+| Token owner and flags after `UpdateToken` | Automatic, when the token is next used |
+| `swap_assets` empty | Automatic, at the next cached-data refresh |
+| Rewards missing, and refunds recorded as rewards | [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) |
+| Votes the contract refused; votes stored under the producer address | [`scripts/repair-votes`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) |
+| Stakes and fusions marked inactive by a refused cancel | Reindex |
+| Stake times one momentum late | Reindex |
+| Other rows created by refused calls, such as `pillar_updates` or `delegations` | Reindex |
+| `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
+| Rows from momentums a reorganization replaced | Reindex |
+| PTLCs created before the upgrade | Reindex |
 
-**Fix:** Replaced with `utils.BlockTypeUserReceive` (3) and
-`utils.BlockTypeContractSend` (4). Historical data is repopulated by
-[`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
+**Status:** Fixed. [Reindexing](../operations/backfill.md#reindexing) repairs
+everything in one go and is the recommended path.
 
-**Affected:** Any DB that ran the indexer before the fix. Detection:
-`SELECT reward_type, COUNT(*) FROM reward_transactions GROUP BY
-reward_type` — should show entries for types 1, 3, 4, 5 (and now 2
-post-classification fix).
+## Several pillars under one owner
+
+**What:** One address can own several pillars, but
+[`pillars`](../schema/pillars.md) has `owner_address` as its primary key. The
+pillars share one row, which shows whichever was written last.
+[`votes`](../schema/votes.md) likewise keeps one vote per owner and proposal.
+
+**Why:** Inherited from the original schema. Fixing it changes a primary key
+that API consumers rely on.
+
+**Mitigation:** None today. [`pillar_updates`](../schema/pillar_updates.md)
+does have every pillar's registrations and updates.
+
+## Genesis fusions and delegations are missing
+
+**What:** Fusions and delegations that are part of the genesis configuration
+are not in [`fusions`](../schema/fusions.md) or
+[`delegations`](../schema/delegations.md).
+
+**Why:** They have no account block to index.
+
+**Affected:** Active-fusion totals on networks whose genesis includes fusions
+are lower than the plasma contract's own total.
 
 ## Historical SDK accelerator-types JSON panic
 
@@ -7837,7 +8062,8 @@ transaction counter that mirrors the `/transactions` row count.
   increment the relevant `znn_*` / `qsr_*` column and update
   `first_active_at` (MIN) / `last_active_at` (MAX) atomically. Only ZNN and
   QSR token standards write to the flow columns; other tokens update activity
-  only.
+  only. A receive block carries no amount of its own, so the received amount
+  and token come from the paired send block.
 - **`tx_count` + `first_seen` / `last_seen`** — `BumpTxCountBatch` in the
   same file. Called once per role the address plays in each block (sender +
   recipient, deduped for self-sends), so the counter matches the
@@ -8622,10 +8848,11 @@ retries the height — so per-row inserts should be idempotent under retry:
   `ON CONFLICT … DO UPDATE SET …`.
 - A handful of additive counters (`cumulative_rewards.amount`) use
   `DO UPDATE SET amount = existing + EXCLUDED` — these are **not** safe to
-  re-run blindly outside the original transaction. The one-shot backfill
-  scripts in [`scripts/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts)
-  must use `ON CONFLICT (hash) DO NOTHING` on the event-keyed table and rely
-  on the `RowsAffected()` skip to avoid double-counting.
+  re-run blindly outside the original transaction. The one-shot scripts in
+  [`scripts/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts)
+  must rebuild such a table as a whole, not add to it.
+- `momentums` is a plain `INSERT`. A height that is already stored is an error,
+  so a momentum can never be counted twice.
 
 ## When this page changes
 
@@ -8690,11 +8917,10 @@ UPDATE SET amount = existing + EXCLUDED`. Called from
 ## Gotchas
 
 - **Additive updates are not idempotent outside the original transaction.**
-  Re-running historical processing without first removing the contributing
-  reward_transactions rows will double-count. The
-  [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
-  script uses `ON CONFLICT (hash) DO NOTHING` on the event table first and
-  only updates this table on a successful insert, to avoid that.
+  Re-running historical processing would double-count. To repair this table,
+  run
+  [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards),
+  which replaces it with the sums of `reward_transactions`.
 - See [`docs/schema/conventions.md`](conventions.md#batch-writes-and-idempotency).
 - `RewardTypeDelegation` (2) was historically empty until migration 011's
   reward classification fix; rows with type 2 should now reflect delegate
@@ -8823,6 +9049,8 @@ erDiagram
     accounts       ||--|| sentinels      : "owner"
     accounts       ||--o{ stakes         : "address"
     accounts       ||--o{ fusions        : "address / beneficiary"
+    accounts       ||--o{ htlcs          : "time_locked / hash_locked address"
+    accounts       ||--o{ ptlcs          : "time_locked / destination address"
 ```
 
 ## Accelerator-Z
@@ -8900,7 +9128,7 @@ including the ABI-derived `cancel_id`.
 | `momentum_timestamp` | `BIGINT` | NO | — | Unix seconds. |
 | `momentum_height` | `BIGINT` | NO | — | Joins to [`momentums.height`](momentums.md). |
 | `qsr_amount` | `BIGINT` | NO | — | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
-| `expiration_height` | `BIGINT` | NO | — | Approximate height at which the fusion can be cancelled; `momentum_height + FusionExpirationBlocks` (≈ 1 hour @ 10s blocks). |
+| `expiration_height` | `BIGINT` | NO | — | First height at which the fusion can be cancelled: the momentum the contract block acknowledged + `FusionExpirationBlocks` (3600 momentums, about 10 hours). Normally `momentum_height + 3599`. |
 | `is_active` | `BOOLEAN` | NO | — | False after `CancelFuse`. |
 | `cancel_id` | `TEXT` | NO | — | ABI-encoded `CancelFuse(id)` parameter. |
 
@@ -8932,11 +9160,12 @@ including the ABI-derived `cancel_id`.
 
 ## Gotchas
 
-- `expiration_height` is **approximate** — it's the current momentum height
-  plus a fixed block-time constant (`FusionExpirationBlocks ≈ 360` blocks
-  for a 1-hour window at 10s/block). The chain's actual expiry is enforced
-  on the contract side; this column is a UI hint, not an authoritative
-  expiry time.
+- `expiration_height` matches the contract's own value. It counts from the
+  momentum the contract block **acknowledged**, which is normally the one
+  before the momentum that includes it, not from `momentum_height`. Before
+  migration 018 the column held `momentum_height + 360`.
+- Fusions made in the genesis block have no `Fuse` block, so they are not in
+  this table.
 - `beneficiary` defaults to the sender if no `address` input is supplied in
   the Fuse call.
 - Same `cancel_id` correctness note as stakes — if `Cancel` doesn't flip
@@ -9123,6 +9352,7 @@ no-foreign-keys design apply uniformly.
 | [`stakes`](stakes.md) | Staking entries (with ABI-derived `cancel_id`). |
 | [`fusions`](fusions.md) | Plasma fusion entries (with ABI-derived `cancel_id`). |
 | [`htlcs`](htlcs.md) | Hash-time-locked contract entries (Create → Unlock/Reclaim). |
+| [`ptlcs`](ptlcs.md) | Point-time-locked contract entries (go-zenon-v1 networks). |
 
 ### Accelerator-Z
 
@@ -9169,6 +9399,12 @@ no-foreign-keys design apply uniformly.
 | [`pillar_stat_histories`](pillar_stat_histories.md) | Daily per-pillar weight + delegator count. |
 | [`bridge_stat_histories`](bridge_stat_histories.md) | Daily per-(network, chain, token) wrap/unwrap volume. |
 
+### Internal
+
+| Table | What it holds |
+|---|---|
+| [`momentum_undo`](momentum_undo.md) | Undo log for chain reorganizations. |
+
 ## Where rows come from
 
 - Most rows are written by `processMomentum` in
@@ -9191,6 +9427,73 @@ goroutine layout.
 appendix generated from a freshly migrated database. In this checkout it is
 a status page with the regeneration command; the hand-written per-table
 pages and the SQL migrations are the canonical references.
+
+
+=== docs/schema/momentum_undo.md ===
+
+---
+title: momentum_undo
+---
+
+# `momentum_undo`
+
+## Purpose
+
+Undo log for chain reorganizations. It holds the row changes of the last 60
+momentums so the indexer can take them back when the node switches to another
+branch. Internal to the indexer; consumers should not read it.
+
+See
+[Sync and recovery](../architecture/sync-and-recovery.md#chain-reorganizations)
+for how it is used.
+
+## Columns
+
+| Column | Type | Null | Default | Notes |
+|---|---|---|---|---|
+| `id` | `BIGSERIAL` | NO | — | Primary key; the order the changes were made in. |
+| `height` | `BIGINT` | NO | — | Momentum whose transaction made the change. |
+| `table_name` | `TEXT` | NO | — | Changed table. |
+| `op` | `TEXT` | NO | — | `INSERT`, `UPDATE` or `DELETE`. |
+| `row_data` | `JSONB` | NO | — | The new row for an `INSERT`, the old row otherwise. |
+
+## Primary key & indexes
+
+- **Primary key:** `id`.
+- `idx_momentum_undo_height`.
+
+## Relations
+
+- `height` ↔ [`momentums.height`](momentums.md).
+
+## Write path
+
+- A trigger, `momentum_undo_trg`, on every table the per-momentum transaction
+  writes. It only fires while the setting `nom.undo_height` is set, which
+  `queueUndoCapture`
+  ([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
+  does inside the transactions of momentums near the frontier.
+- The same function deletes entries older than 60 momentums.
+- `rollback_momentums(target_height)` applies the entries above the target in
+  reverse order and deletes them. It raises an error, and changes nothing, if
+  the log does not cover the whole range.
+
+## Read patterns
+
+None for consumers.
+
+## Gotchas
+
+- Writes made by the bridge, cached-data and cron loops are not journaled. They
+  are refreshed from the node anyway. If such a loop updated a row after the
+  journaled change, a rollback restores the older values until the next refresh.
+- **Adding a table** that `processMomentum` writes to? Give it a primary key and
+  the trigger in the same migration, or a reorganization will leave orphaned
+  rows in it.
+- **Adding a column** to a journaled table is safe. Log entries written before
+  the migration restore it as `NULL`, so a `NOT NULL` column needs the indexer
+  to be caught up on a stable chain for 60 momentums before it can roll back
+  across the migration.
 
 
 === docs/schema/momentums.md ===
@@ -9237,12 +9540,14 @@ table that has a `momentum_height` or `momentum_hash` column joins back here.
 [`MomentumRepository.InsertBatch`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/repository/momentum.go)
 is queued at the end of every `processMomentum` call in
 [`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go).
-The INSERT uses `ON CONFLICT (height) DO NOTHING`, so a momentum retried after
-a partial-batch rollback is idempotent.
+It is a plain INSERT: indexing a height that is already stored fails and rolls
+the whole momentum back, so its counters cannot be applied twice. After a chain
+reorganization the rows of the abandoned branch are removed and the heights are
+indexed again with new hashes (see
+[Sync and recovery](../architecture/sync-and-recovery.md#chain-reorganizations)).
 
 The pillar lookup that fills `producer_owner` / `producer_name` runs before
-the batch is sent (see `getPillarInfoForProducer`); a brand-new pillar may
-appear here with empty fields until the next cached-data refresh.
+the batch is sent (see `getPillarInfoForProducer`).
 
 ## Read patterns
 
@@ -9533,16 +9838,20 @@ their historical fields preserved.
 
 - **`UpsertBatch`** from `updateCachedData` in
   [`internal/indexer/indexer.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/indexer.go),
-  refreshing the full pillar set every 5 minutes.
-- **`UpdateSpawnInfoBatch`** during a Register block when a descendant burn
-  carries the slot QSR cost (in `embedded.go`'s pillar handler).
+  refreshing the full pillar set every 5 minutes. A row revoked under the same
+  name in the last 10 minutes stays revoked, because the node's list may be
+  older than the revocation.
+- **`InsertRegisteredBatch`** from the Pillar `Register` / `RegisterLegacy`
+  handler, so a new pillar appears in the momentum that registered it. It
+  records `spawn_timestamp` and the QSR slot cost burned by the call.
 - **`IncrementMomentumCountBatch`** every time a block whose producer is
   this pillar is processed.
 - **`UpdateVotingActivity`** from the cron loop in
   [`internal/indexer/cron.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/cron.go).
 - **`SetAsRevokedBatch`** from the Pillar `Revoke` handler — sets
   `is_revoked = true` and `revoke_timestamp`, **preserving** other fields
-  (producer/withdraw/rank/momentum count). See
+  (producer/withdraw/rank/momentum count). It only touches the row if the
+  revoked pillar's name matches. See
   [`docs/reference/known-issues.md`](../reference/known-issues.md) for the
   prior buggy behavior that wiped history.
 
@@ -9557,6 +9866,9 @@ their historical fields preserved.
 
 ## Gotchas
 
+- One address can own several pillars, but the primary key is `owner_address`,
+  so they share a single row. See
+  [`known-issues.md`](../reference/known-issues.md).
 - Revoked pillars stay in this table — filter on `is_revoked = false` for
   active sets.
 - `voting_activity` is refreshed on cron tick (default 10 min); freshly
@@ -9719,6 +10031,105 @@ is the contract; this table mirrors the latest view).
   10,000.
 
 
+=== docs/schema/ptlcs.md ===
+
+---
+title: ptlcs
+---
+
+# `ptlcs`
+
+## Purpose
+
+One row per PTLC (point-time-locked contract) entry. A PTLC works like an
+[HTLC](htlcs.md), but the lock is a public key ("point") instead of a hash, and
+it opens with a **signature** instead of a preimage. The sender **Creates** an
+entry with a point lock and an expiry. Whoever can sign for the point can
+**Unlock** it. After expiry the sender can **Reclaim** it, or earlier with a
+signature for an optional second lock, the reclaim lock.
+
+The PTLC contract exists only on go-zenon-v1 networks where the PTLC spork is
+active. On other networks this table stays empty.
+
+## Columns
+
+From
+[`migrations/017_ptlcs.up.sql`](https://github.com/0x3639/nom-indexer-go/blob/main/migrations/017_ptlcs.up.sql).
+
+| Column | Type | Null | Default | Notes |
+|---|---|---|---|---|
+| `id` | `TEXT` | NO | — | Primary key. The hash of the send block that created the entry. |
+| `time_locked_address` | `TEXT` | NO | `''` | Sender (`z1…`); can reclaim. |
+| `destination_address` | `TEXT` | NO | `''` | Recipient set at creation. The all-zero address (`EmptyAddress`) means anyone with a valid signature. |
+| `token_standard` | `TEXT` | NO | `''` | Locked token (`zts1…`). |
+| `amount` | `BIGINT` | NO | `0` | Locked amount. int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
+| `expiration_timestamp` | `BIGINT` | NO | `0` | Unix seconds. |
+| `point_type` | `SMALLINT` | NO | `0` | Type of the point lock. |
+| `point_lock` | `TEXT` | NO | `''` | Hex-encoded public key. |
+| `reclaim_point_type` | `SMALLINT` | NO | `-1` | Type of the reclaim lock; `-1` = no reclaim lock. |
+| `reclaim_point_lock` | `TEXT` | NO | `''` | Hex-encoded public key; empty without a reclaim lock. |
+| `status` | `SMALLINT` | NO | `0` | Lifecycle, see below. |
+| `signature` | `TEXT` | NO | `''` | Hex-encoded signature that settled the entry; empty while active and after a plain `Reclaim`. |
+| `creation_momentum_height` | `BIGINT` | NO | `0` | Momentum height of the creation. |
+| `creation_momentum_timestamp` | `BIGINT` | NO | `0` | Unix seconds of that momentum. |
+| `settle_momentum_height` | `BIGINT` | NO | `0` | Momentum height of the unlock or reclaim; `0` while active. |
+| `settle_momentum_timestamp` | `BIGINT` | NO | `0` | Unix seconds of that momentum; `0` while active. |
+
+## Enums
+
+| Column | Value | Meaning |
+|---|---|---|
+| `status` | `0` | active |
+| `status` | `1` | unlocked |
+| `status` | `2` | reclaimed |
+| `point_type`, `reclaim_point_type` | `0` | Ed25519 |
+| `point_type`, `reclaim_point_type` | `1` | BIP-340 |
+| `point_type`, `reclaim_point_type` | `2` | secp256k1 point |
+| `reclaim_point_type` | `-1` | no reclaim lock |
+
+The Go constants are `PtlcStatus*` and `PtlcNoReclaimLock` in
+[`internal/models/models.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/models.go).
+
+## Primary key & indexes
+
+- **Primary key:** `id`.
+- `idx_ptlcs_time_locked`, `idx_ptlcs_destination`, `idx_ptlcs_status`.
+
+## Relations
+
+- `time_locked_address`, `destination_address` ↔ [`accounts.address`](accounts.md).
+- `token_standard` ↔ [`tokens.token_standard`](tokens.md).
+- `id` ↔ [`account_blocks.hash`](account_blocks.md) of the creating send.
+
+## Write path
+
+All writes come from `indexPtlcContract` in
+[`internal/indexer/ptlc.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/ptlc.go):
+
+- **`InsertBatch`** on `Create` and `CreateWithReclaimLock`.
+- **`SettleBatch`** on `Unlock` and `ProxyUnlock` (`status = 1`), and on
+  `Reclaim` and `ReclaimWithSignature` (`status = 2`).
+
+Calls the contract rejected are ignored, so a failed unlock leaves the entry
+active.
+
+## Read patterns
+
+- **Active PTLCs** — `WHERE status = 0`.
+- **PTLCs for an address** — `WHERE time_locked_address = $1 OR destination_address = $1`.
+- **PTLC by id** — direct PK lookup.
+
+## Gotchas
+
+- `ProxyUnlock` names the destination in the call itself.
+  `destination_address` keeps the value from creation. To see who was paid, look
+  at the settling block's descendants in [`account_blocks`](account_blocks.md).
+- The znn-sdk-go ABI tables do not include this contract. The indexer ships its
+  own copy of the go-zenon-v1 ABI in `ptlc.go`.
+- PTLCs created before the upgrade to migration 017 are not backfilled. A
+  reindex adds them.
+
+
 === docs/schema/reward_transactions.md ===
 
 ---
@@ -9770,18 +10181,14 @@ Stake, Liquidity contracts). Companion to the rolled-up
 
 - **`indexLiquidityReward`** — receive paired with a send from
   `LiquidityTreasuryAddress`; classified `RewardTypeLiquidity`.
-- **`indexReceivedReward`** — receive paired with a contract-send from
-  pillar/sentinel/stake/liquidity to the empty token standard; classified
-  by `classifyReward` (pillar vs delegation split via
-  `IsWithdrawAddress`).
+- **`indexReceivedReward`** — receive of ZNN or QSR that the token contract
+  minted for a `CollectReward` call; classified by `classifyReward` (pillar vs
+  delegation split via `IsWithdrawAddress`). See
+  [`indexing/rewards.md`](../indexing/rewards.md) for the chain it follows.
 
-The insert uses `ON CONFLICT (hash) DO NOTHING` so it's idempotent. The
-sibling `UpdateCumulativeRewardsBatch` is still queued by the live
-indexer in the same batch, so reprocessing already-committed reward
-events outside a rollback can double-count the rollup. The
-`scripts/backfill-rewards` one-shot avoids that by checking
-`RowsAffected()` before touching cumulative rewards — see
-[`docs/schema/conventions.md`](conventions.md#batch-writes-and-idempotency).
+`RewardRepository.Rebuild`, run by `scripts/backfill-rewards`, replaces this
+table and [`cumulative_rewards`](cumulative_rewards.md) from
+[`account_blocks`](account_blocks.md).
 
 ## Read patterns
 
@@ -9794,10 +10201,12 @@ events outside a rollback can double-count the rollup. The
 
 ## Gotchas
 
-- The historical reward-detection bug (pre-`utils.BlockType*` fix) meant
-  no rows existed in this table for a long stretch. Run
+- Releases before migration 017 missed most rewards and could record refunds
+  (a cancelled stake, a QSR withdrawal) as rewards. Run
   [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
-  to populate them from `account_blocks`.
+  once to rebuild the table from `account_blocks`.
+- `source_address` is the contract that was asked for the reward. The sender of
+  the payout block itself is the token contract.
 - `source_address` distinguishes pillar/sentinel/stake/liquidity — but
   the pillar/delegation **split** lives in `reward_type`, not
   `source_address`. Both pillar and delegate rewards come from
@@ -9826,7 +10235,7 @@ sentinel-class rewards.
 | Column | Type | Null | Default | Notes |
 |---|---|---|---|---|
 | `owner` | `TEXT` | NO | — | Primary key. Sentinel's controlling address. |
-| `registration_timestamp` | `BIGINT` | NO | — | Unix seconds of registration. |
+| `registration_timestamp` | `BIGINT` | NO | — | Unix seconds of the momentum the registration acknowledged, as the contract stores it. |
 | `is_revocable` | `BOOLEAN` | NO | — | Whether the sentinel can be revoked now. |
 | `revoke_cooldown` | `TEXT` | NO | — | Seconds remaining (stringified to match SDK shape). |
 | `active` | `BOOLEAN` | NO | — | Whether the sentinel is currently active. |
@@ -9846,7 +10255,11 @@ sentinel-class rewards.
 
 - **`UpsertBatch`** from `updateCachedData` in
   [`internal/indexer/indexer.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/indexer.go).
-  Paginated `GetAllActive` calls populate the full active set every 5 min.
+  Paginated `GetAllActive` calls refresh the full active set every 5 min.
+  A sentinel whose `Revoke` call was accepted stays inactive, even if the node's
+  list is older than the revocation.
+- **`InsertRegisteredBatch`** from the Sentinel `Register` handler, so a new
+  sentinel appears in the momentum that registered it.
 - **`SetInactiveBatch`** from the Sentinel `Revoke` handler in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
 
@@ -9861,9 +10274,9 @@ sentinel-class rewards.
 - `revoke_cooldown` is `TEXT`, not numeric — it mirrors the SDK's
   stringified representation. Convert with `::bigint` in queries if you
   need ordering.
-- Only `Revoke` events are indexed for state changes; new registrations
-  appear via the 5-min cached-data refresh, not on the block they happened
-  in.
+- `is_revocable` and `revoke_cooldown` change with time, not with blocks. They
+  are only as fresh as the last 5-minute refresh, and a row that has just been
+  registered holds placeholders until then.
 
 
 === docs/schema/stakes.md ===
@@ -9886,7 +10299,7 @@ correlate a future `Cancel` call with the stake it cancels.
 |---|---|---|---|---|
 | `id` | `TEXT` | NO | — | Primary key. The stake's account-block hash. |
 | `address` | `TEXT` | NO | — | Staker (`z1…`). |
-| `start_timestamp` | `BIGINT` | NO | — | Unix seconds. |
+| `start_timestamp` | `BIGINT` | NO | — | Unix seconds of the momentum the contract block acknowledged, as the contract stores it. |
 | `expiration_timestamp` | `BIGINT` | NO | — | `start_timestamp + duration_in_sec`. |
 | `znn_amount` | `BIGINT` | NO | — | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
 | `duration_in_sec` | `INT` | NO | — | Lock duration. |
@@ -9922,6 +10335,11 @@ correlate a future `Cancel` call with the stake it cancels.
 
 ## Gotchas
 
+- `start_timestamp` is normally one momentum (10 s) earlier than the momentum
+  that includes the stake.
+- A `Cancel` the contract rejects (for example, before expiry) leaves
+  `is_active` alone. Releases before migration 017 ignored the rejection and
+  marked the stake inactive; only a reindex corrects those rows.
 - `cancel_id` derivation depends on the SDK's ABI tables being correct.
   If a Cancel arrives but `is_active` doesn't flip, the most likely cause
   is a mismatched cancel_id (re-derive with `getStakeCancelID` and compare).
@@ -9992,31 +10410,10 @@ Amounts are int64 `BIGINT`; timestamps are Unix seconds; hashes follow the
 
 ## Notes
 
-### Known limitation — this table is currently EMPTY
-
-As of `znn-sdk-go@v0.1.12`, **`swap_assets` will remain empty** even on a
-fully synced indexer. This is **not** an indexer bug — it is an upstream SDK
-defect:
-
-- `SwapApi.GetAssets()` in `znn-sdk-go@v0.1.12` passes a **nil result map by
-  value** to the RPC client. Because the map is passed by value (and is nil),
-  the decoded response is discarded and the method returns an **empty map**
-  with no error.
-- `syncSwapAssets` therefore iterates over zero entries, writes no rows, and
-  logs `swap sync: assets snapshot complete` with `count=0`. No error is
-  raised; the cached-data refresh completes normally.
-
-The table will start populating once one of the following happens:
-
-1. The upstream SDK is fixed to allocate the result map before the RPC call, or
-2. A local wrapper is added in this repo that allocates the map and calls the
-   RPC directly (bypassing the buggy SDK method).
-
-**Operators and consumers should not be alarmed by an empty `swap_assets`
-table** — it reflects the SDK limitation above, not missing or failed
-indexing. The companion [`swap_retrievals`](swap_retrievals.md) table is
-**unaffected**, because it is built from account-block (`RetrieveAssets`) data
-rather than this RPC, and populates normally.
+- `SwapApi.GetAssets()` in `znn-sdk-go` v0.1.12 discarded its response, so this
+  table stayed empty in releases built with it. The SDK fixed this and the
+  indexer now uses v0.6.0. The first cached-data refresh after an upgrade fills
+  the table; no reindex is needed.
 
 
 === docs/schema/swap_retrievals.md ===
@@ -10391,8 +10788,13 @@ that the cron loops keep current.
 ## Write path
 
 - **`UpsertBatch`** from `processAccountBlocks` whenever the account block
-  carries a `TokenInfo` field (token issue or update event), in
+  carries a `TokenInfo` field (any block that moves the token), in
   [`internal/indexer/processor.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/processor.go).
+  It refreshes the supplies, `owner`, `is_mintable`, `is_burnable` and
+  `is_utility`.
+- **`UpsertBatch`** again after an accepted `Burn` or `UpdateToken`
+  (`refreshToken`). Those calls change a token without moving it, so the
+  indexer asks the node for the new state with `TokenApi.GetByZts`.
 - **`UpdateBurnAmountBatch`** from the Token contract's `Burn` handler in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
 - **`IncrementTransactionCountBatch`** whenever a block with `TokenInfo`
@@ -10561,11 +10963,16 @@ on `VoteByName` or `VoteByProdAddress`:
 2. The repository tries `ProjectRepository.GetIDFromVotingID(id)` first;
    if it misses, falls back to
    `ProjectPhaseRepository.GetProjectAndPhaseIDFromVotingID(id)`.
-3. For `VoteByName`, the voter is the pillar owner resolved from the
-   `name` input through the cached pillar map. For `VoteByProdAddress`,
-   the voter is the paired send block's address directly.
+3. The voter is always the pillar's owner address. `VoteByName` resolves it
+   from the `name` input; `VoteByProdAddress` resolves it from the sender,
+   which is the pillar's producer address. If the pillar is unknown, the vote
+   is stored under its sender with a warning.
 4. `VoteRepository.InsertBatch` upserts on `(voter_address, voting_id)`,
    replacing the prior vote.
+
+Projects and phases arrive with the 5-minute cached-data refresh, so a vote
+cast right after a proposal is created is stored with an empty `project_id`.
+`VoteRepository.LinkUnresolved` fills it in after each refresh.
 
 ## Read patterns
 
@@ -10584,7 +10991,8 @@ on `VoteByName` or `VoteByProdAddress`:
 - A pillar can have at most one row per `voting_id` (enforced by the
   unique constraint). The re-vote behavior is overwrite, not append; if
   you need vote history, walk `account_blocks WHERE method LIKE
-  'VoteBy%' AND address = $1` directly.
+  'VoteBy%' AND address = $1` directly. `VoteByProdAddress` calls are sent by
+  the producer address, not the owner.
 - `vote` values 0/1/2 are unsigned in spirit; SMALLINT accepts a wider
   range but the contract only emits those three.
 - Pre-migration-006 duplicates were collapsed by the migration. Any
@@ -16114,7 +16522,7 @@ is passed.
 ## What unit tests cover
 
 - Pure helpers — `safeBigIntToInt64`, `formatArg`, `flowColumn`,
-  `ParseCronInterval`, `withRetry`, `determineRewardType`,
+  `ParseCronInterval`, `withRetry`, `contractCallFailed`,
   `sanitizeJSONForPostgres`.
 - ABI decoding via real SDK ABIs (no DB required) —
   [`internal/indexer/decoder_real_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/decoder_real_test.go).

@@ -49,6 +49,20 @@ func (r *VoteRepository) InsertBatch(batch *pgx.Batch, v *models.Vote) {
 		v.VoterAddress, v.ProjectID, v.PhaseID, v.VotingID, v.Vote)
 }
 
+// LinkUnresolved fills in project_id (and phase_id) on votes that were indexed
+// before the project or phase they target was known. Returns the rows updated.
+func (r *VoteRepository) LinkUnresolved(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE votes v SET project_id = t.project_id, phase_id = t.phase_id
+		FROM (
+			SELECT voting_id, id AS project_id, '' AS phase_id FROM projects
+			UNION ALL
+			SELECT voting_id, project_id, id FROM project_phases
+		) t
+		WHERE v.project_id = '' AND v.voting_id = t.voting_id`)
+	return tag.RowsAffected(), err
+}
+
 // GetVoteCountForProjects counts distinct projects voted on by a voter
 func (r *VoteRepository) GetVoteCountForProjects(ctx context.Context, voterAddress string, projectIDs []string) (int, error) {
 	var count int
@@ -227,10 +241,11 @@ func (r *VoteRepository) loadActivePillarNames(ctx context.Context) ([]string, e
 // loadVotesByVotingID fetches every vote covering the given voting_ids
 // and groups them by voting_id → active pillar name → vote code.
 //
-// VoteByName rows store owner_address. VoteByProdAddress rows store a
-// producer address, so the query resolves those through the historical
-// pillar_updates row at the vote height, with a current-producer fallback
-// for old data that predates the update log.
+// Votes are stored under the pillar's owner address. Rows written before
+// VoteByProdAddress was resolved hold a producer address instead, so the query
+// maps those through the historical pillar_updates row at the vote height, with
+// a current-producer fallback for data that predates the update log. Such a
+// pillar can have two rows per proposal; the later one counts.
 func (r *VoteRepository) loadVotesByVotingID(ctx context.Context, votingIDs []string) (map[string]map[string]int16, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT v.voting_id,
@@ -261,7 +276,8 @@ func (r *VoteRepository) loadVotesByVotingID(ctx context.Context, votingIDs []st
 		  ) current_producer_p ON owner_p.owner_address IS NULL
 		                      AND hist.owner_address IS NULL
 		 WHERE v.voting_id = ANY($1)
-		   AND COALESCE(owner_p.name, hist_p.name, current_producer_p.name) IS NOT NULL`,
+		   AND COALESCE(owner_p.name, hist_p.name, current_producer_p.name) IS NOT NULL
+		 ORDER BY v.momentum_height`,
 		votingIDs)
 	if err != nil {
 		return nil, err

@@ -8,9 +8,8 @@ How to get a local checkout building and tests running.
 
 ## Prerequisites
 
-- Go **1.25+**. `go.mod` declares 1.25 (the prometheus + kin-openapi
-  upgrades pulled the floor up from 1.24); older toolchains will
-  refuse to compile.
+- Go **1.26+**. `go.mod` declares 1.26 because `znn-sdk-go` v0.6.0
+  requires it; older toolchains will refuse to compile.
 - A working C toolchain. CGO is required for `secp256k1`:
     - macOS: Xcode command-line tools (`xcode-select --install`).
     - Linux: `gcc` + `libc-dev` (usually `apt install build-essential`).

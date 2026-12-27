@@ -26,8 +26,11 @@ func (r *TokenRepository) Upsert(ctx context.Context, t *models.Token) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (token_standard) DO UPDATE SET
 			domain = EXCLUDED.domain,
+			owner = EXCLUDED.owner,
 			total_supply = EXCLUDED.total_supply,
-			max_supply = EXCLUDED.max_supply`,
+			max_supply = EXCLUDED.max_supply,
+			is_burnable = EXCLUDED.is_burnable,
+			is_mintable = EXCLUDED.is_mintable`,
 		t.TokenStandard, t.Name, t.Symbol, t.Domain, t.Decimals, t.Owner,
 		t.TotalSupply, t.MaxSupply, t.IsBurnable, t.IsMintable, t.IsUtility)
 	return err
@@ -41,8 +44,11 @@ func (r *TokenRepository) UpsertBatch(batch *pgx.Batch, t *models.Token) {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (token_standard) DO UPDATE SET
 			domain = EXCLUDED.domain,
+			owner = EXCLUDED.owner,
 			total_supply = EXCLUDED.total_supply,
-			max_supply = EXCLUDED.max_supply`,
+			max_supply = EXCLUDED.max_supply,
+			is_burnable = EXCLUDED.is_burnable,
+			is_mintable = EXCLUDED.is_mintable`,
 		t.TokenStandard, t.Name, t.Symbol, t.Domain, t.Decimals, t.Owner,
 		t.TotalSupply, t.MaxSupply, t.IsBurnable, t.IsMintable, t.IsUtility)
 }
@@ -193,5 +199,5 @@ func (r *TokenRepository) GetAll(ctx context.Context) ([]*models.Token, error) {
 		}
 		tokens = append(tokens, &t)
 	}
-	return tokens, nil
+	return tokens, rows.Err()
 }
