@@ -926,6 +926,11 @@ paths:
         above the last one you saw therefore means: discard what you
         stored from that height up. Heights can go back by up to 60.
 
+        If you reconnect with `from_height`, momentums below that
+        height are sent only if they are replaced after you connect.
+        To also learn about replacements that happened while you were
+        disconnected, start 60 below the last height you saw.
+
         ## Close codes
 
         | Code | Meaning |

@@ -425,11 +425,21 @@ func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 				zap.Uint64("height", m.Height),
 				zap.Int("txCount", len(m.Content)))
 
-			opts := processOptions{journal: m.Height+undoWindow > frontierHeight}
+			opts := processOptions{journal: m.Height+undoWindow > frontierHeight, extendsTip: true}
+			tipMoved := false
 			if err := withRetry(ctx, i.logger, "processMomentum", func() error {
-				return i.processMomentum(ctx, m, opts)
+				err := i.processMomentum(ctx, m, opts)
+				if errors.Is(err, errTipMoved) {
+					tipMoved = true
+					return nil
+				}
+				return err
 			}); err != nil {
 				return 0, fmt.Errorf("failed to process momentum %d: %w", m.Height, err)
+			}
+			if tipMoved {
+				i.logger.Info("stored tip changed, reloading it", zap.Uint64("height", m.Height))
+				break
 			}
 			i.lastProgressAt.Store(time.Now().Unix())
 			tip = &models.Momentum{Height: m.Height, Hash: m.Hash.String()}
@@ -1363,6 +1373,10 @@ func (i *Indexer) UpdateCachedDataPublic(ctx context.Context) error {
 // Backfill finds and reprocesses any missing or incomplete momentums.
 // Missing = height gaps in the momentums table
 // Incomplete = momentums where tx_count > actual account blocks stored
+//
+// If there are any, it first rolls back the most recent momentums (see
+// beginRepair). Catch-up in this or another process indexes them again; one
+// that is already running waits until the backfill is done.
 func (i *Indexer) Backfill(ctx context.Context) error {
 	i.logger.Info("starting backfill check")
 
@@ -1418,6 +1432,15 @@ func (i *Indexer) Backfill(ctx context.Context) error {
 	}
 
 	i.logger.Info("backfill: found gaps to fill", zap.Int("count", len(missingHeights)))
+
+	tip, release, repairErr := i.beginRepair(ctx)
+	if repairErr != nil {
+		return fmt.Errorf("prepare backfill: %w", repairErr)
+	}
+	defer release()
+	for len(missingHeights) > 0 && missingHeights[len(missingHeights)-1] > tip {
+		missingHeights = missingHeights[:len(missingHeights)-1]
+	}
 	failed := 0
 
 	// Process each missing momentum

@@ -50,9 +50,14 @@ type processOptions struct {
 	// journal records the transaction's row changes in the undo log so the
 	// momentum can be rolled back if the chain reorganizes.
 	journal bool
+	// extendsTip makes the transaction wait for other writers and fail with
+	// errTipMoved unless the momentum directly follows the stored tip. Callers
+	// that leave it unset must hold the lock themselves (see beginRepair).
+	extendsTip bool
 	// indexedBlocks is set when repairing a momentum whose row already exists:
-	// it holds the block hashes already stored for it. Those blocks, and the
-	// momentum-level writes, are skipped so nothing is counted twice.
+	// it holds the block hashes already stored for it. Those blocks, except for
+	// their links, and the momentum-level writes are skipped so nothing is
+	// counted twice.
 	indexedBlocks map[string]bool
 }
 
@@ -64,6 +69,9 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 	repairing := opts.indexedBlocks != nil
 
 	batch := &pgx.Batch{}
+	if opts.extendsTip {
+		batch.Queue(`SELECT lock_momentum_tip($1)`, int64(m.Height)-1)
+	}
 	if opts.journal {
 		queueUndoCapture(batch, m.Height)
 	}
@@ -76,7 +84,7 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 	// Process account blocks if any
 	if len(m.Content) > 0 {
 		// Process each account block
-		events, err := i.processAccountBlocks(ctx, batch, m, opts.indexedBlocks)
+		events, err := i.processAccountBlocks(ctx, batch, m, opts)
 		if err != nil {
 			return fmt.Errorf("failed to process account blocks: %w", err)
 		}
@@ -123,6 +131,9 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 	}
 	if closeErr := results.Close(); closeErr != nil && batchErr == nil {
 		batchErr = fmt.Errorf("close batch results: %w", closeErr)
+	}
+	if isTipMoved(batchErr) {
+		return fmt.Errorf("momentum %d: %w", m.Height, errTipMoved)
 	}
 	if batchErr != nil {
 		return fmt.Errorf("momentum %d batch failed: %w", m.Height, batchErr)
@@ -306,32 +317,37 @@ func queueAccountBlockNotify(batch *pgx.Batch, ab *models.AccountBlock, txData *
 // the address happens to transact again.
 func (i *Indexer) updateBalances(ctx context.Context, batch *pgx.Batch, headers []*types.AccountHeader, momentumTimestamp int64) error {
 	for _, header := range headers {
-		accountInfo, err := i.client().LedgerApi.GetAccountInfoByAddress(header.Address)
-		if err != nil {
-			return fmt.Errorf("get account info for %s: %w", header.Address, err)
+		if err := i.updateBalance(batch, header.Address, momentumTimestamp); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		if accountInfo.BalanceInfoMap != nil {
-			for tokenStandard, balanceInfo := range accountInfo.BalanceInfoMap {
-				if balanceInfo.Balance != nil && balanceInfo.Balance.Sign() >= 0 {
-					// Check for Int64 overflow before conversion. Balance columns are BIGINT,
-					// so values >math.MaxInt64 are silently capped. ZNN/QSR amounts use 1e8
-					// satoshi scaling and are well below int64 max today; reconsider if any
-					// token's supply approaches 9.22e18 satoshi.
-					balanceInt64 := safeBigIntToInt64(balanceInfo.Balance, i.logger,
-						"balance overflow",
-						zap.String("address", header.Address.String()),
-						zap.String("token", tokenStandard.String()))
-					balance := &models.Balance{
-						Address:              header.Address.String(),
-						TokenStandard:        tokenStandard.String(),
-						Balance:              balanceInt64,
-						LastUpdatedTimestamp: momentumTimestamp,
-					}
-					i.repos.Balance.UpsertBatch(batch, balance)
-				}
-			}
+// updateBalance queues storing every balance the node reports for an address.
+func (i *Indexer) updateBalance(batch *pgx.Batch, address types.Address, timestamp int64) error {
+	accountInfo, err := i.client().LedgerApi.GetAccountInfoByAddress(address)
+	if err != nil {
+		return fmt.Errorf("get account info for %s: %w", address, err)
+	}
+	for tokenStandard, balanceInfo := range accountInfo.BalanceInfoMap {
+		if balanceInfo.Balance == nil || balanceInfo.Balance.Sign() < 0 {
+			continue
 		}
+		// Check for Int64 overflow before conversion. Balance columns are BIGINT,
+		// so values >math.MaxInt64 are silently capped. ZNN/QSR amounts use 1e8
+		// satoshi scaling and are well below int64 max today; reconsider if any
+		// token's supply approaches 9.22e18 satoshi.
+		balanceInt64 := safeBigIntToInt64(balanceInfo.Balance, i.logger,
+			"balance overflow",
+			zap.String("address", address.String()),
+			zap.String("token", tokenStandard.String()))
+		i.repos.Balance.UpsertBatch(batch, &models.Balance{
+			Address:              address.String(),
+			TokenStandard:        tokenStandard.String(),
+			Balance:              balanceInt64,
+			LastUpdatedTimestamp: timestamp,
+		})
 	}
 	return nil
 }
@@ -340,23 +356,22 @@ func (i *Indexer) updateBalances(ctx context.Context, batch *pgx.Batch, headers 
 // webhooks are enabled it also returns one account_block.inserted event
 // per processed block; these are NOT emitted here — processMomentum emits
 // them only after the per-momentum transaction commits. blockEvents is nil
-// (no allocation) when webhooks are disabled. Blocks listed in alreadyIndexed
-// are skipped.
+// (no allocation) when webhooks are disabled. Blocks in opts.indexedBlocks
+// only have their links written again, because those may point at a block that
+// was missing until now.
 //
 // Every block a momentum lists must be fetched: a missing one is an error, not
 // a skip, because the height would otherwise be committed with a hole in it.
-func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m *api.Momentum, alreadyIndexed map[string]bool) ([]webhooks.Event, error) {
+func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m *api.Momentum, opts processOptions) ([]webhooks.Event, error) {
 	var blockEvents []webhooks.Event
 
 	// Links between blocks are written after every block is inserted, so they
 	// hold regardless of the order the momentum lists its blocks in.
 	links := &pgx.Batch{}
+	// Owners of the pillars registered so far in this momentum, by name.
+	newPillars := map[string]string{}
 
 	for _, header := range m.Content {
-		if alreadyIndexed[header.Hash.String()] {
-			continue
-		}
-
 		block, err := i.client().LedgerApi.GetAccountBlockByHash(header.Hash)
 		if err != nil {
 			return nil, fmt.Errorf("get account block %s: %w", header.Hash, err)
@@ -365,6 +380,28 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 		// a reorg orphaned it), which the SDK decodes to an empty block.
 		if block == nil || block.Hash != header.Hash {
 			return nil, fmt.Errorf("account block %s of momentum %d not found on node", header.Hash, m.Height)
+		}
+
+		// Update paired block reference. For a send the node reports the receiver
+		// it knows at its frontier, which may be on a branch that is abandoned
+		// later. The receiver sets the link when it is indexed itself, so the
+		// node's answer only matters if that has already happened.
+		pairedAccountBlock := ""
+		if block.PairedAccountBlock != nil {
+			paired := block.PairedAccountBlock.Hash.String()
+			if !block.IsSendBlock() {
+				pairedAccountBlock = paired
+				i.repos.AccountBlock.UpdatePairedBlockBatch(links, paired, block.Hash.String())
+			} else if !opts.extendsTip {
+				i.repos.AccountBlock.LinkStoredReceiverBatch(links, block.Hash.String(), paired)
+			}
+		}
+		// Update descendant blocks
+		for _, descendant := range block.DescendantBlocks {
+			i.repos.AccountBlock.UpdateDescendantOfBatch(links, descendant.Hash.String(), block.Hash.String())
+		}
+		if opts.indexedBlocks[header.Hash.String()] {
+			continue
 		}
 
 		// Decode transaction data if any
@@ -391,11 +428,6 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 		i.repos.Account.UpsertBatch(batch, account)
 
 		// Build account block model
-		pairedAccountBlock := ""
-		if block.PairedAccountBlock != nil {
-			pairedAccountBlock = block.PairedAccountBlock.Hash.String()
-		}
-
 		data := ""
 		if len(block.Data) > 0 {
 			data = hex.EncodeToString(block.Data)
@@ -457,8 +489,9 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 		case utils.BlockTypeUserSend, utils.BlockTypeContractSend:
 			i.repos.Account.AddSendBatch(batch, sender, tokenStd, amountInt64, ts)
 		case utils.BlockTypeUserReceive, utils.BlockTypeContractReceive, utils.BlockTypeGenesisReceive:
-			// A receive block carries no amount or token of its own (genesis
-			// receives excepted); the value moved is on the paired send.
+			// A receive block carries no amount or token of its own; the value
+			// moved is on the paired send. Genesis receives have neither: nodes
+			// report amount 0 for them, so genesis funds are not counted here.
 			receivedToken, received := tokenStd, amountInt64
 			if block.PairedAccountBlock != nil {
 				receivedToken = block.PairedAccountBlock.TokenStandard.String()
@@ -483,16 +516,6 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 			i.repos.Account.BumpTxCountBatch(batch, recipient, ts)
 		}
 
-		// Update paired block reference
-		if block.PairedAccountBlock != nil {
-			i.repos.AccountBlock.UpdatePairedBlockBatch(links, block.PairedAccountBlock.Hash.String(), block.Hash.String())
-		}
-
-		// Update descendant blocks
-		for _, descendant := range block.DescendantBlocks {
-			i.repos.AccountBlock.UpdateDescendantOfBatch(links, descendant.Hash.String(), block.Hash.String())
-		}
-
 		// Process embedded contract events: a contract-receive block paired
 		// with a user-send call into one of our tracked embedded contracts.
 		// Calls the contract rejected changed no state and are not events.
@@ -503,7 +526,7 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 
 			pairedTxData := i.tryDecodeTxData(block.PairedAccountBlock)
 			if pairedTxData != nil {
-				i.indexEmbeddedContracts(ctx, batch, block, pairedTxData, m)
+				i.indexEmbeddedContracts(ctx, batch, block, pairedTxData, m, newPillars)
 
 				// These two change a token without sending any of it, so no
 				// block of this momentum carries the token's new state.

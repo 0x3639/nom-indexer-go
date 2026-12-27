@@ -101,6 +101,15 @@ func (r *AccountBlockRepository) UpdatePairedBlockBatch(batch *pgx.Batch, hash, 
 		hash, pairedHash)
 }
 
+// LinkStoredReceiverBatch queues setting a send's receiver, if that receiver is
+// stored.
+func (r *AccountBlockRepository) LinkStoredReceiverBatch(batch *pgx.Batch, sendHash, receiverHash string) {
+	batch.Queue(`
+		UPDATE account_blocks SET paired_account_block = $2
+		WHERE hash = $1 AND EXISTS (SELECT 1 FROM account_blocks WHERE hash = $2)`,
+		sendHash, receiverHash)
+}
+
 // UpdateDescendantOf updates the descendant_of field
 func (r *AccountBlockRepository) UpdateDescendantOf(ctx context.Context, hash, parentHash string) error {
 	_, err := r.pool.Exec(ctx, `

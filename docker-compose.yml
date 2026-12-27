@@ -82,8 +82,8 @@ services:
   # from its dev branch until dev is merged to main. Use instead of the
   # `local-node` profile, not alongside it: both publish the same P2P port.
   #
+  # First set NODE_URL_WS=ws://znnd-v1:35998 in .env, then run
   #   docker compose --profile local-node-v1 up -d --build
-  # Then set NODE_URL_WS=ws://znnd-v1:35998 in .env.
   #
   # v1 has its own storage format, so it keeps a separate volume and always
   # syncs from genesis; go-zenon snapshots (znnd-bootstrap) do not work here.

@@ -25,6 +25,22 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Serializes the transactions that write momentum data, until the caller's
+-- transaction ends. Indexer.Backfill holds the same lock for its whole run.
+-- Raises NM001 if the stored tip is not expected_tip once the lock is granted,
+-- because another process rolled momentums back in the meantime.
+CREATE OR REPLACE FUNCTION lock_momentum_tip(expected_tip BIGINT) RETURNS void AS $$
+DECLARE
+    tip BIGINT;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('nom_indexer.momentums'));
+    SELECT COALESCE(MAX(height), 0) INTO tip FROM momentums;
+    IF tip <> expected_tip THEN
+        RAISE EXCEPTION 'stored tip is momentum %, expected %', tip, expected_tip USING ERRCODE = 'NM001';
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 -- Reverts every journaled write above target_height, newest first. Raises when
 -- the journal does not cover the whole range, so a partial rollback can never
 -- be committed. Returns the number of momentums removed.
@@ -35,6 +51,7 @@ DECLARE
     entry    RECORD;
     pk_match TEXT;
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('nom_indexer.momentums'));
     SELECT MAX(height) INTO tip FROM momentums;
     IF tip IS NULL OR tip <= target_height THEN
         RETURN 0;
@@ -65,6 +82,24 @@ BEGIN
 
     DELETE FROM momentum_undo WHERE height > target_height;
     RETURN tip - target_height;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Rolls back every momentum the journal still covers. Repairs that write outside
+-- the per-momentum transactions run this first: the journal holds copies of rows
+-- from before the repair, and a later rollback would bring those back. What is
+-- left is too old to be reorganized, and the indexer indexes the rest again.
+CREATE OR REPLACE FUNCTION rollback_journaled_momentums() RETURNS BIGINT AS $$
+DECLARE
+    base BIGINT;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('nom_indexer.momentums'));
+    SELECT m.height INTO base FROM momentums m
+    WHERE NOT EXISTS (
+        SELECT 1 FROM momentum_undo u
+        WHERE u.height = m.height AND u.table_name = 'momentums' AND u.op = 'INSERT')
+    ORDER BY m.height DESC LIMIT 1;
+    RETURN rollback_momentums(COALESCE(base, 0));
 END;
 $$ LANGUAGE plpgsql;
 

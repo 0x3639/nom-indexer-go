@@ -1,0 +1,110 @@
+package handlers
+
+import (
+	"context"
+	"reflect"
+	"testing"
+
+	"github.com/0x3639/nom-indexer-go/internal/models"
+)
+
+type streamFrame struct {
+	height          uint64
+	momentum, block string
+}
+
+// momentumFrame is a frame of the momentum stream, which has one per momentum.
+func momentumFrame(height uint64, hash string) streamFrame {
+	return streamFrame{height, hash, hash}
+}
+
+func TestStreamCursor(t *testing.T) {
+	stored := &fakeStreamRepo{byH: map[uint64]*models.Momentum{
+		98: {Height: 98, Hash: "98a"},
+		99: {Height: 99, Hash: "99a"},
+	}}
+	tests := []struct {
+		name     string
+		floor    uint64
+		replayed []streamFrame
+		live     []streamFrame
+		want     []streamFrame
+	}{
+		{
+			name:     "overlap with the replay is sent once",
+			floor:    100,
+			replayed: []streamFrame{momentumFrame(100, "100a"), momentumFrame(101, "101a")},
+			live:     []streamFrame{momentumFrame(99, "99a"), momentumFrame(100, "100a"), momentumFrame(101, "101a"), momentumFrame(102, "102a")},
+			want:     []streamFrame{momentumFrame(102, "102a")},
+		},
+		{
+			name:     "chain returns to a branch it left",
+			floor:    100,
+			replayed: []streamFrame{momentumFrame(100, "100a"), momentumFrame(101, "101a")},
+			live:     []streamFrame{momentumFrame(101, "101b"), momentumFrame(101, "101a"), momentumFrame(102, "102a")},
+			want:     []streamFrame{momentumFrame(101, "101b"), momentumFrame(101, "101a"), momentumFrame(102, "102a")},
+		},
+		{
+			// The events were buffered before the replay read the new branch.
+			// 100a makes the client drop 101b, so that has to come again.
+			name:     "buffered events of an abandoned branch",
+			floor:    100,
+			replayed: []streamFrame{momentumFrame(100, "100b"), momentumFrame(101, "101b")},
+			live:     []streamFrame{momentumFrame(100, "100a"), momentumFrame(100, "100b"), momentumFrame(101, "101b")},
+			want:     []streamFrame{momentumFrame(100, "100a"), momentumFrame(100, "100b"), momentumFrame(101, "101b")},
+		},
+		{
+			name:  "replacement below the starting height before any live frame",
+			floor: 100,
+			live:  []streamFrame{momentumFrame(99, "99b"), momentumFrame(100, "100b")},
+			want:  []streamFrame{momentumFrame(99, "99b"), momentumFrame(100, "100b")},
+		},
+		{
+			name:  "starting height is in the future",
+			floor: 103,
+			live:  []streamFrame{momentumFrame(101, "101a"), momentumFrame(102, "102a"), momentumFrame(103, "103a")},
+			want:  []streamFrame{momentumFrame(103, "103a")},
+		},
+		{
+			name:     "blocks of one momentum are separate frames",
+			floor:    100,
+			replayed: []streamFrame{{100, "100a", "x"}},
+			live:     []streamFrame{{100, "100a", "x"}, {100, "100a", "y"}},
+			want:     []streamFrame{{100, "100a", "y"}},
+		},
+		{
+			name:     "block moves to another momentum and back",
+			floor:    100,
+			replayed: []streamFrame{{100, "100a", "x"}},
+			live:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}},
+			want:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}},
+		},
+		{
+			name:  "old heights repaired by a backfill",
+			floor: 0,
+			live:  []streamFrame{momentumFrame(500, "500a"), momentumFrame(20, "20a")},
+			want:  []streamFrame{momentumFrame(500, "500a")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newStreamCursor(tt.floor)
+			if err := c.assumeBelowFloor(context.Background(), stored); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range tt.replayed {
+				c.markReplayed(f.height, f.momentum, f.block)
+			}
+			var got []streamFrame
+			for _, f := range tt.live {
+				if !c.skip(f.height, f.momentum, f.block) {
+					c.markLive(f.height, f.momentum, f.block)
+					got = append(got, f)
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("sent %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

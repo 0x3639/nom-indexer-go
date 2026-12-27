@@ -16,19 +16,7 @@ import (
 	"github.com/0x3639/nom-indexer-go/internal/api/httpx"
 	"github.com/0x3639/nom-indexer-go/internal/api/stream"
 	"github.com/0x3639/nom-indexer-go/internal/auth"
-	"github.com/0x3639/nom-indexer-go/internal/models"
 )
-
-// streamMomentumsRepo is the slice of MomentumRepository the stream
-// handler needs for replay. Defined as an interface so tests can swap
-// a fake without spinning up Postgres.
-//
-// ListByHeightRange exists specifically so replay is a single range
-// scan rather than N point lookups — see comment on replay().
-type streamMomentumsRepo interface {
-	GetLatest(ctx context.Context) (*models.Momentum, error)
-	ListByHeightRange(ctx context.Context, from, to uint64, limit int) ([]*models.Momentum, error)
-}
 
 // Tunables for the WebSocket connection. Sub-second precision matters
 // here because momentums commit on a ~10 s cadence.
@@ -198,6 +186,9 @@ func streamToken(r *http.Request) (token, code string) {
 // 13M-row momentums table this turns a 5-second replay into a single
 // ~30 ms scan.
 func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo, fromHeight uint64, cursor *streamCursor) error {
+	if err := cursor.assumeBelowFloor(ctx, repo); err != nil {
+		return err
+	}
 	latest, err := repo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -221,7 +212,7 @@ func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo,
 		if err := writeFrame(ctx, conn, dto.FromMomentum(m)); err != nil {
 			return err
 		}
-		cursor.markReplayed(m.Height, m.Hash)
+		cursor.markReplayed(m.Height, m.Hash, m.Hash)
 	}
 	return nil
 }
@@ -248,13 +239,13 @@ func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*
 				_ = conn.Close(4000, "slow_consumer: reconnect with from_height")
 				return
 			}
-			if cursor.skip(m.Height, m.Hash) {
+			if cursor.skip(m.Height, m.Hash, m.Hash) {
 				continue
 			}
 			if err := writeFrame(ctx, conn, m); err != nil {
 				return
 			}
-			cursor.markLive(m.Height, m.Hash)
+			cursor.markLive(m.Height, m.Hash, m.Hash)
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

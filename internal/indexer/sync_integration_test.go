@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sdkembedded "github.com/0x3639/znn-sdk-go/api/embedded"
 	"github.com/0x3639/znn-sdk-go/embedded"
@@ -38,6 +40,7 @@ var journaledTables = []string{
 var (
 	alice = types.ParseAddressPanic("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz")
 	bob   = types.ParseAddressPanic("z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx")
+	carol = types.ParseAddressPanic("z1qzzpkamentranx3fktyt0pr6kfd00rjpye5y0n")
 )
 
 // scriptedChain is a JSON-RPC node serving a hand-built chain.
@@ -91,6 +94,8 @@ func (c *scriptedChain) momentum(blocks ...*api.AccountBlock) {
 			Address: b.Address, HashHeight: types.HashHeight{Hash: b.Hash, Height: b.Height},
 		})
 	}
+	// Nodes list blocks by address, then height.
+	sort.Slice(m.Content, nom.AccountBlockHeaderComparer(m.Content))
 	c.momentums = append(c.momentums, &api.Momentum{Momentum: m, Producer: bob})
 }
 
@@ -146,10 +151,21 @@ func (c *scriptedChain) serve(method string, params []json.RawMessage) any {
 	case "ledger.getAccountBlockByHash":
 		var hash types.Hash
 		_ = json.Unmarshal(params[0], &hash)
-		if b, ok := c.blocks[hash]; ok {
-			return b
+		b, ok := c.blocks[hash]
+		if !ok {
+			return nil
 		}
-		return nil
+		if b.IsSendBlock() { // nodes report the receiver, if there is one already
+			for _, r := range c.blocks {
+				if r.PairedAccountBlock != nil && r.PairedAccountBlock.Hash == hash {
+					send, receiver := *b, *r
+					receiver.PairedAccountBlock = nil
+					send.PairedAccountBlock = &receiver
+					return &send
+				}
+			}
+		}
+		return b
 	case "embedded.token.getByZts":
 		var zts string
 		_ = json.Unmarshal(params[0], &zts)
@@ -191,6 +207,8 @@ func (c *scriptedChain) serve(method string, params []json.RawMessage) any {
 type switchableNode struct {
 	mu    sync.Mutex
 	chain *scriptedChain
+	// onCall, if set, runs before each request is answered.
+	onCall func(method string)
 }
 
 func (n *switchableNode) set(c *scriptedChain) {
@@ -211,8 +229,11 @@ func newSyncIndexer(t *testing.T, chain *scriptedChain) (*Indexer, *switchableNo
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		node.mu.Lock()
-		current := node.chain
+		current, onCall := node.chain, node.onCall
 		node.mu.Unlock()
+		if onCall != nil {
+			onCall(req.Method)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0", "id": req.ID, "result": current.serve(req.Method, req.Params),
@@ -357,13 +378,7 @@ func TestIntegration_Reorg_MatchesFreshIndexOfWinningBranch(t *testing.T) {
 
 	node.set(winner)
 	mustCatchUp(t, idx, uint64(len(winner.momentums)))
-	got := dumpTables(t)
-	for _, table := range journaledTables {
-		if !reflect.DeepEqual(got[table], want[table]) {
-			t.Errorf("%s after reorg:\n got %s\nwant %s", table,
-				strings.Join(got[table], "\n     "), strings.Join(want[table], "\n     "))
-		}
-	}
+	diffTables(t, dumpTables(t), want)
 }
 
 // A node on an unrelated chain must not cause a rollback.
@@ -522,7 +537,7 @@ func TestIntegration_ContractStateMatchesNode(t *testing.T) {
 
 // A pillar has one vote per proposal, whichever way it casts it.
 func TestIntegration_VotesBelongToThePillarOwner(t *testing.T) {
-	producer := types.ParseAddressPanic("z1qzzpkamentranx3fktyt0pr6kfd00rjpye5y0n")
+	producer := carol
 	proposal := types.NewHash([]byte("proposal"))
 	c := newScriptedChain()
 	c.momentum()
@@ -547,30 +562,27 @@ func TestIntegration_VotesBelongToThePillarOwner(t *testing.T) {
 	}
 }
 
-// rewardChain claims a reward and, separately, gets a stake refunded.
-func rewardChain(t *testing.T) *scriptedChain {
+// addRewardActivity claims a reward and, separately, gets a stake refunded.
+func addRewardActivity(t *testing.T, c *scriptedChain, amount int64) {
 	t.Helper()
-	c := newScriptedChain()
-	c.momentum()
 	claim := c.userSend(alice, types.StakeContract, types.ZnnTokenStandard, 0, encode(t, "common", "CollectReward"))
 	cancel := c.userSend(alice, types.StakeContract, types.ZnnTokenStandard, 0, encode(t, "stake", "Cancel", types.ZeroHash))
 	c.momentum(claim, cancel)
 
 	mint := c.send(utils.BlockTypeContractSend, types.StakeContract, types.TokenContract, types.ZnnTokenStandard, 0,
-		encode(t, "token", "Mint", types.QsrTokenStandard, big.NewInt(250), alice))
+		encode(t, "token", "Mint", types.QsrTokenStandard, big.NewInt(amount), alice))
 	refund := c.send(utils.BlockTypeContractSend, types.StakeContract, alice, types.ZnnTokenStandard, 999, nil)
-	// Parents listed before the blocks they emit, as nodes do: the link to a
-	// descendant is written while its own row is still to be inserted.
 	c.momentum(c.contractReceive(claim, callOK, mint), mint, c.contractReceive(cancel, callOK, refund), refund)
 
-	payout := c.send(utils.BlockTypeContractSend, types.TokenContract, alice, types.QsrTokenStandard, 250, nil)
+	payout := c.send(utils.BlockTypeContractSend, types.TokenContract, alice, types.QsrTokenStandard, amount, nil)
 	c.momentum(c.contractReceive(mint, callOK, payout), payout)
 	c.momentum(c.userReceive(payout), c.userReceive(refund))
-	return c
 }
 
 func TestIntegration_RewardsAreMintedPayoutsNotRefunds(t *testing.T) {
-	c := rewardChain(t)
+	c := newScriptedChain()
+	c.momentum()
+	addRewardActivity(t, c, 250)
 	idx, _ := newSyncIndexer(t, c)
 	mustCatchUp(t, idx, 5)
 
@@ -588,6 +600,7 @@ func TestIntegration_RewardsAreMintedPayoutsNotRefunds(t *testing.T) {
 	check("live")
 	live := dumpTables(t)
 
+	forgetUndo(t, 5)
 	if _, err := idx.repos.Reward.Rebuild(context.Background()); err != nil {
 		t.Fatalf("rebuild: %v", err)
 	}
@@ -601,37 +614,289 @@ func TestIntegration_RewardsAreMintedPayoutsNotRefunds(t *testing.T) {
 	}
 }
 
-// Repairing an incomplete momentum adds what is missing and nothing else.
-func TestIntegration_Backfill_DoesNotDoubleCount(t *testing.T) {
+// forgetUndo makes the momentums up to height as old as those outside the undo
+// window, or as those an indexer without an undo log wrote.
+func forgetUndo(t *testing.T, height int) {
+	t.Helper()
+	if _, err := testPool.Exec(context.Background(), `DELETE FROM momentum_undo WHERE height <= $1`, height); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// indexWithout indexes the chain as an indexer that failed to fetch one block:
+// everything about the block is missing, except from the momentum's tx_count.
+func indexWithout(t *testing.T, idx *Indexer, node *switchableNode, c *scriptedChain, height int, lost types.Hash) {
+	t.Helper()
+	full := c.momentums[height-1]
+	partial := *full.Momentum
+	partial.Content = nil
+	for _, h := range full.Content {
+		if h.Hash != lost {
+			partial.Content = append(partial.Content, h)
+		}
+	}
+	served := c.fork(len(c.momentums), 0)
+	served.momentums[height-1] = &api.Momentum{Momentum: &partial, Producer: full.Producer}
+	node.set(served)
+	mustCatchUp(t, idx, uint64(len(c.momentums)))
+	if _, err := testPool.Exec(context.Background(), `UPDATE momentums SET tx_count = $2 WHERE height = $1`, height, len(full.Content)); err != nil {
+		t.Fatal(err)
+	}
+	node.set(c)
+}
+
+// diffTables reports the rows only one of the two dumps has.
+func diffTables(t *testing.T, got, want map[string][]string) {
+	t.Helper()
+	only := func(in, notIn []string) string {
+		seen := map[string]bool{}
+		for _, row := range notIn {
+			seen[row] = true
+		}
+		var out string
+		for _, row := range in {
+			if !seen[row] {
+				out += "\n     " + row
+			}
+		}
+		return out
+	}
+	for _, table := range journaledTables {
+		if !reflect.DeepEqual(got[table], want[table]) {
+			t.Errorf("%s:\n got%s\nwant%s", table, only(got[table], want[table]), only(want[table], got[table]))
+		}
+	}
+}
+
+// Whichever block is missing, repairing its momentum must leave the database as
+// if it had never been lost.
+func TestIntegration_Backfill_RestoresAnyLostBlock(t *testing.T) {
+	ctx := context.Background()
+	c := baseChain(t)
+	addBranchActivity(t, c, 100)
+	addRewardActivity(t, c, 250)
+	c.momentum(c.userSend(alice, bob, types.ZnnTokenStandard, 1, nil)) // never received
+	repairable := len(c.momentums)
+	addBranchActivity(t, c, 3) // still in the undo log when the repair runs
+
+	idx, _ := newSyncIndexer(t, c)
+	mustCatchUp(t, idx, uint64(len(c.momentums)))
+	want := dumpTables(t)
+
+	// The pillar registration (momentum 3) is left out: later momentums were
+	// indexed without the pillar, and only a reindex repairs that.
+	for height := 4; height <= repairable; height++ {
+		for _, lost := range c.momentums[height-1].Content {
+			t.Run(fmt.Sprintf("%d/%s", height, lost.Hash.String()[:8]), func(t *testing.T) {
+				idx, node := newSyncIndexer(t, c)
+				indexWithout(t, idx, node, c, height, lost.Hash)
+				if reflect.DeepEqual(dumpTables(t), want) {
+					t.Fatal("nothing is missing; the test proves nothing")
+				}
+				forgetUndo(t, repairable)
+				if err := idx.Backfill(ctx); err != nil {
+					t.Fatalf("Backfill: %v", err)
+				}
+				if _, err := idx.repos.Reward.Rebuild(ctx); err != nil {
+					t.Fatalf("Rebuild: %v", err)
+				}
+				mustCatchUp(t, idx, uint64(len(c.momentums)))
+				diffTables(t, dumpTables(t), want)
+			})
+		}
+	}
+}
+
+func TestIntegration_Backfill_LeavesCompleteMomentumsAlone(t *testing.T) {
 	c := baseChain(t)
 	addBranchActivity(t, c, 100)
 	idx, _ := newSyncIndexer(t, c)
 	ctx := context.Background()
+	mustCatchUp(t, idx, 5)
+	want := dumpTables(t)
 
-	m := c.momentums[3]
-	mustCatchUp(t, idx, uint64(len(c.momentums)))
-	if err := idx.backfillMomentum(ctx, m); err != nil {
-		t.Fatalf("backfill of a complete momentum: %v", err)
-	}
-	if err := idx.processMomentum(ctx, m, processOptions{}); err == nil {
-		t.Error("indexing an existing height again succeeded")
-	}
-	if n := queryInt(t, `SELECT znn_sent FROM accounts WHERE address = $1`, alice.String()); n != 200 {
-		t.Errorf("znn_sent = %d, want 200", n)
-	}
-
-	lost := m.Content[0].Hash.String()
-	if _, err := testPool.Exec(ctx, `DELETE FROM account_blocks WHERE hash = $1`, lost); err != nil {
-		t.Fatal(err)
-	}
 	if err := idx.Backfill(ctx); err != nil {
 		t.Fatalf("Backfill: %v", err)
 	}
-	if n := queryInt(t, `SELECT COUNT(*) FROM account_blocks WHERE momentum_height = 4`); n != int64(len(m.Content)) {
-		t.Errorf("momentum 4 has %d blocks, want %d", n, len(m.Content))
+	if err := idx.backfillMomentum(ctx, c.momentums[3]); err != nil {
+		t.Fatalf("backfill of a complete momentum: %v", err)
 	}
-	if n := queryInt(t, `SELECT qsr_sent FROM accounts WHERE address = $1`, bob.String()); n != 200 {
-		t.Errorf("qsr_sent = %d, want 200: blocks already stored were counted again", n)
+	if err := idx.processMomentum(ctx, c.momentums[3], processOptions{}); err == nil {
+		t.Error("indexing an existing height again succeeded")
+	}
+	diffTables(t, dumpTables(t), want)
+}
+
+// Repairs write rows the undo log has older copies of. A reorganization after
+// the repair must not bring those back.
+func TestIntegration_Reorg_KeepsEarlierRepairs(t *testing.T) {
+	ctx := context.Background()
+	base := baseChain(t)
+	addBranchActivity(t, base, 100)
+	addRewardActivity(t, base, 250)
+	forkHeight := len(base.momentums)
+	loser, winner := base.fork(forkHeight, 1000), base.fork(forkHeight, 2000)
+	addRewardActivity(t, loser, 7)
+	addRewardActivity(t, winner, 9)
+	winner.momentum()
+
+	idx, _ := newSyncIndexer(t, winner)
+	mustCatchUp(t, idx, uint64(len(winner.momentums)))
+	want := dumpTables(t)
+
+	const height = 4
+	for _, lost := range base.momentums[height-1].Content {
+		t.Run(lost.Hash.String()[:8], func(t *testing.T) {
+			idx, node := newSyncIndexer(t, loser)
+			indexWithout(t, idx, node, loser, height, lost.Hash)
+			forgetUndo(t, forkHeight)
+			if err := idx.Backfill(ctx); err != nil {
+				t.Fatalf("Backfill: %v", err)
+			}
+			mustCatchUp(t, idx, uint64(len(loser.momentums)))
+			if _, err := idx.repos.Reward.Rebuild(ctx); err != nil {
+				t.Fatalf("Rebuild: %v", err)
+			}
+			mustCatchUp(t, idx, uint64(len(loser.momentums)))
+
+			node.set(winner)
+			mustCatchUp(t, idx, uint64(len(winner.momentums)))
+			diffTables(t, dumpTables(t), want)
+		})
+	}
+}
+
+// Without the link from a payout to its cause the reward would go unnoticed.
+func TestIntegration_RebuildRefusesIncompleteBlocks(t *testing.T) {
+	c := newScriptedChain()
+	c.momentum()
+	addRewardActivity(t, c, 250)
+	idx, _ := newSyncIndexer(t, c)
+	mustCatchUp(t, idx, 5)
+	forgetUndo(t, 5)
+	if _, err := testPool.Exec(context.Background(), `UPDATE account_blocks SET descendant_of = '' WHERE method = 'Mint'`); err != nil {
+		t.Fatal(err)
+	}
+	before := dumpTables(t)
+	if _, err := idx.repos.Reward.Rebuild(context.Background()); err == nil || !strings.Contains(err.Error(), "1 contract sends have no parent") {
+		t.Fatalf("Rebuild error = %v, want refusal", err)
+	}
+	diffTables(t, dumpTables(t), before)
+}
+
+// Balances and token supplies come from the node's frontier. An indexer that is
+// one momentum behind copies the abandoned branch's values into the last common
+// momentum, and nothing on the new branch may ever overwrite them.
+func TestIntegration_Reorg_RefreshesStateReadFromNode(t *testing.T) {
+	supply := func(n int64) *sdkembedded.Token {
+		return &sdkembedded.Token{
+			Name: "QSR", Symbol: "QSR", Owner: types.TokenContract, TokenStandard: types.QsrTokenStandard,
+			TotalSupply: big.NewInt(n), MaxSupply: big.NewInt(2000),
+		}
+	}
+	base := baseChain(t)
+	pending := base.userSend(carol, alice, types.ZnnTokenStandard, 1, nil)
+	burn := base.userSend(carol, types.TokenContract, types.QsrTokenStandard, 1, encode(t, "token", "Burn"))
+	base.momentum(burn)
+	base.momentum(base.contractReceive(burn, callOK), pending, base.userSend(carol, bob, types.ZnnTokenStandard, 1, nil))
+	forkHeight := len(base.momentums)
+
+	loser, winner := base.fork(forkHeight, 1000), base.fork(forkHeight, 2000)
+	loser.tokens[types.QsrTokenStandard] = supply(900)
+	lostBurn := loser.userSend(carol, types.TokenContract, types.QsrTokenStandard, 100, encode(t, "token", "Burn"))
+	loser.momentum(lostBurn)
+	loser.momentum(loser.contractReceive(lostBurn, callOK), loser.userReceive(pending))
+	winner.tokens[types.QsrTokenStandard] = supply(1000)
+	for n := 0; n < 3; n++ {
+		winner.momentum(winner.userSend(alice, bob, types.ZnnTokenStandard, 1, nil))
+	}
+
+	idx, _ := newSyncIndexer(t, winner)
+	mustCatchUp(t, idx, uint64(len(winner.momentums)))
+	want := dumpTables(t)
+
+	idx, node := newSyncIndexer(t, loser)
+	mustCatchUp(t, idx, uint64(len(loser.momentums)))
+	node.set(winner)
+	mustCatchUp(t, idx, uint64(len(winner.momentums)))
+	diffTables(t, dumpTables(t), want)
+}
+
+// Another process may roll momentums back between two steps of the catch-up.
+func TestIntegration_CatchUp_NoticesThatTheTipMoved(t *testing.T) {
+	c := baseChain(t)
+	addBranchActivity(t, c, 100)
+	idx, _ := newSyncIndexer(t, c)
+	mustCatchUp(t, idx, 5)
+	want := dumpTables(t)
+
+	idx, node := newSyncIndexer(t, c)
+	var once sync.Once
+	node.onCall = func(method string) {
+		// Called for the first block of momentum 4, when the tip is known to be 3.
+		if method == "ledger.getAccountBlockByHash" && queryInt(t, `SELECT COUNT(*) FROM momentums`) == 3 {
+			once.Do(func() { queryInt(t, `SELECT rollback_momentums(2)`) })
+		}
+	}
+	mustCatchUp(t, idx, 5)
+	diffTables(t, dumpTables(t), want)
+}
+
+func TestIntegration_CatchUp_WaitsForARepair(t *testing.T) {
+	c := baseChain(t)
+	idx, _ := newSyncIndexer(t, c)
+	ctx := context.Background()
+	mustCatchUp(t, idx, 3)
+	c.momentum()
+
+	tip, release, err := idx.beginRepair(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tip != 0 {
+		t.Errorf("tip = %d, want 0: the undo log covers the whole chain", tip)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := idx.catchUp(ctx)
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for queryInt(t, `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("catch-up never waited for the repair")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := queryInt(t, `SELECT COUNT(*) FROM momentums`); n != 0 {
+		t.Errorf("%d momentums written during the repair", n)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("catchUp: %v", err)
+	}
+	if n := queryInt(t, `SELECT MAX(height) FROM momentums`); n != 4 {
+		t.Errorf("height = %d, want 4", n)
+	}
+}
+
+// The pillar contract sees a registration it handled earlier in the momentum.
+func TestIntegration_DelegationToPillarOfTheSameMomentum(t *testing.T) {
+	c := newScriptedChain()
+	c.momentum()
+	register := c.userSend(bob, types.PillarContract, types.ZnnTokenStandard, 15000,
+		encode(t, "pillar", "Register", "new-pillar", bob, bob, uint8(10), uint8(90)))
+	delegate := c.userSend(alice, types.PillarContract, types.ZnnTokenStandard, 0, encode(t, "pillar", "Delegate", "new-pillar"))
+	c.momentum(register, delegate)
+	c.momentum(c.contractReceive(register, callOK), c.contractReceive(delegate, callOK))
+
+	idx, _ := newSyncIndexer(t, c)
+	mustCatchUp(t, idx, 3)
+	if n := queryInt(t, `SELECT COUNT(*) FROM delegations d
+		JOIN accounts a ON a.address = d.delegator_address AND a.delegate = d.pillar_owner_address
+		WHERE a.address = $1 AND a.delegate = $2`, alice.String(), bob.String()); n != 1 {
+		t.Error("delegation not recorded")
 	}
 }
 
@@ -665,6 +930,10 @@ func TestIntegration_Ptlc_Lifecycle(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ptlc:\n got %+v\nwant %+v", got, want)
+	}
+	if n := queryInt(t, `SELECT COUNT(*) FROM account_blocks WHERE (hash = $1 AND input->>'pointLock' = 'aabb' AND input->>'reclaimPointLock' = 'cc')
+		OR (hash = $2 AND input->>'signature' = '0102')`, create.Hash.String(), unlock.Hash.String()); n != 2 {
+		t.Error("account_blocks.input does not hold the locks and signature as hex")
 	}
 	other, err := idx.repos.Ptlc.GetByID(context.Background(), plain.Hash.String())
 	if err != nil {

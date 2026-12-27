@@ -55,7 +55,7 @@ docker compose up -d postgres
 docker exec nom-indexer-postgres psql -U postgres -c 'CREATE DATABASE nom_indexer_test;'
 
 TEST_DATABASE_URL='postgres://postgres:<your-pw>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 The `TestMain` in

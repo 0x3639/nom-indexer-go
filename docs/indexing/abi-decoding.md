@@ -55,7 +55,12 @@ Stringifies arbitrary ABI values:
 - everything else → `fmt.Sprintf("%v", arg)`.
 
 This is lossy for binary inputs but matches the JSONB-friendly shape
-the rest of the schema expects.
+the rest of the schema expects. `account_blocks.data` always has the exact
+bytes.
+
+The PTLC inputs `pointLock`, `reclaimPointLock` and `signature` are an
+exception: `tryDecodeTxData` stores them hex-encoded, because public keys and
+signatures are never readable text.
 
 ## Where decoded data goes
 

@@ -56,11 +56,27 @@ func (r *MomentumRepository) InsertBatch(ctx context.Context, batch *pgx.Batch, 
 // RollbackTo restores the database to the state it had right after height was
 // indexed, using the undo log, and returns the number of momentums removed. It
 // fails without changing anything if the log does not cover every momentum
-// above height.
-func (r *MomentumRepository) RollbackTo(ctx context.Context, height uint64) (int64, error) {
+// above height. The statements in then run in the same transaction.
+func (r *MomentumRepository) RollbackTo(ctx context.Context, height uint64, then *pgx.Batch) (int64, error) {
 	var removed int64
-	err := r.pool.QueryRow(ctx, `SELECT rollback_momentums($1)`, int64(height)).Scan(&removed)
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT rollback_momentums($1)`, int64(height)).Scan(&removed); err != nil {
+			return err
+		}
+		return tx.SendBatch(ctx, then).Close()
+	})
 	return removed, err
+}
+
+// NodeStateAbove returns the addresses whose balances, and the tokens whose
+// state, the momentums above height copied from the node.
+func (r *MomentumRepository) NodeStateAbove(ctx context.Context, height uint64) (addresses, tokens []string, err error) {
+	err = r.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(array_agg(DISTINCT row_data->>'address') FILTER (WHERE table_name = 'balances'), '{}'),
+			COALESCE(array_agg(DISTINCT row_data->>'token_standard') FILTER (WHERE table_name = 'tokens'), '{}')
+		FROM momentum_undo WHERE height > $1`, int64(height)).Scan(&addresses, &tokens)
+	return addresses, tokens, err
 }
 
 // GetByHeight retrieves a momentum by height

@@ -93,6 +93,11 @@ total stays in step with the event rows. See
 [`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
 runs it. Stop the indexer first.
 
+It first rolls back the momentums still in the
+[undo log](../schema/momentum_undo.md), so that a later reorganization cannot
+bring back the old rows. The indexer indexes them again. It refuses to run if a
+contract send has no `descendant_of`, because the walk above would miss rewards.
+
 Run it once on any database written before migration 017. Earlier releases
 looked for direct sends from the reward contracts, so they missed the minted
 rewards and recorded refunds in their place.

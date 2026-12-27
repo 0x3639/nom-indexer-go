@@ -20,7 +20,8 @@ one of:
   `opts.journal`, which records undo data for reorganizations.
 - The backfill (`Indexer.Backfill` or `cmd/backfill`), iterating missing
   heights. For a momentum that is stored but incomplete it passes the blocks
-  already present in `opts.indexedBlocks`, so they are not counted twice.
+  already present in `opts.indexedBlocks`, so they are not counted twice. Only
+  their links to other blocks are written again.
 
 The momentum carries its `Hash`, `Height`, `TimestampUnix`, `Producer`,
 and a `Content` slice of `api.AccountHeader` (each header has a `Hash`
@@ -77,7 +78,9 @@ For each block:
 7. **Update paired + descendant references.** Two follow-up `UPDATE`
    queries fix up `account_blocks.paired_account_block` and
    `descendant_of`. They run after every block of the momentum is inserted, so
-   the order of the blocks does not matter.
+   the order of the blocks does not matter. The pairing is written when the
+   receive block is indexed; what the node reports for a send may come from a
+   later, still replaceable momentum.
 8. **Dispatch to a contract handler.** If the block is a
    ContractReceive on an embedded contract and the contract accepted the call
    (see [rejected calls](../indexing/index.md#rejected-calls)),
@@ -138,6 +141,10 @@ tx.Commit(ctx)
 The batch runs each queued write against the open transaction. If any
 op returns an error, the entire transaction rolls back — no partial
 writes. The sync loop retries on error.
+
+During the catch-up, the batch starts with `lock_momentum_tip(height - 1)`. It
+waits for other processes that write momentums, and fails if the stored tip is no
+longer the previous momentum.
 
 The "first error wins" pattern means the failing op's error is
 returned, not the last; all remaining ops are still `Exec`'d to drain

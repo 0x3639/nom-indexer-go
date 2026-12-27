@@ -44,6 +44,11 @@ for how it is used.
 - `rollback_momentums(target_height)` applies the entries above the target in
   reverse order and deletes them. It raises an error, and changes nothing, if
   the log does not cover the whole range.
+- `rollback_journaled_momentums()` rolls back every momentum the log covers.
+  Repairs call it first (see [Gotchas](#gotchas)).
+- `lock_momentum_tip(expected_tip)` makes the transactions that write momentums
+  wait for each other. It raises `NM001` if the stored tip has changed. The
+  rollback functions and `Indexer.Backfill` take the same advisory lock.
 
 ## Read patterns
 
@@ -51,6 +56,12 @@ None for consumers.
 
 ## Gotchas
 
+- **Repairing old rows?** Call `rollback_journaled_momentums()` first, in the
+  same transaction. The log holds copies of rows from before the repair, and a
+  later rollback would restore them.
+- `balances` and `tokens` are copied from the node's current state, so an old copy
+  may already include the abandoned branch. `rollbackReorg` therefore reads the
+  affected addresses and tokens from the node again.
 - Writes made by the bridge, cached-data and cron loops are not journaled. They
   are refreshed from the node anyway. If such a loop updated a row after the
   journaled change, a rollback restores the older values until the next refresh.

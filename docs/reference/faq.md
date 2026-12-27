@@ -10,9 +10,9 @@ Common questions and the queries / files that answer them.
 
 `updateBalances` skips momentums with ≥1000 transactions (the
 `genesisBalanceUpdateThreshold` constant). Genesis is the obvious
-case. Use [`accounts.genesis_znn_balance`](../schema/accounts.md) /
-`genesis_qsr_balance` for genesis seeds, and the live RPC for current
-balances on rarely-touched addresses.
+case. Use the live RPC for current balances on rarely-touched addresses.
+[Genesis balances are not recorded](known-issues.md#genesis-balances-are-not-recorded)
+anywhere.
 
 ## Why does `tokens.holder_count` lag?
 

@@ -36,11 +36,15 @@ see [known issues](docs/reference/known-issues.md#databases-written-before-migra
 - Missing blocks and RPC errors fail the momentum, which is then retried. Before,
   the block was skipped.
 - The indexer exits on SIGTERM. Before, it hung until it was killed.
+- A backfill restores the links between a repaired block and the blocks around it.
 
 ### Changed
 
 - The momentum and transaction streams resend heights that a reorganization
   replaced, with their new hashes. Heights can therefore go back by up to 60.
+- A backfill makes a running indexer wait, and the last 60 or so momentums are
+  indexed again after it. The same goes for `scripts/backfill-rewards` and
+  `scripts/repair-votes`, which now need migration 019.
 
 ### Added
 

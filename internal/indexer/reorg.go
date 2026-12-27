@@ -2,10 +2,14 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/zenon-network/go-zenon/common/types"
 	"go.uber.org/zap"
 
 	"github.com/0x3639/nom-indexer-go/internal/models"
@@ -18,12 +22,98 @@ const undoWindow = 60
 
 // queueUndoCapture makes the current per-momentum transaction journal its row
 // changes (see migrations/019_momentum_undo) and drops entries that have aged
-// out of the window. It must be queued before any other statement.
+// out of the window. It must be queued before any statement that writes.
 func queueUndoCapture(batch *pgx.Batch, height uint64) {
 	batch.Queue(`SELECT set_config('nom.undo_height', $1, true)`, strconv.FormatUint(height, 10))
 	if height > undoWindow {
 		batch.Queue(`DELETE FROM momentum_undo WHERE height <= $1`, int64(height-undoWindow))
 	}
+}
+
+// errTipMoved is returned for a momentum that no longer follows the stored tip,
+// because another process rolled momentums back after the caller read the tip.
+var errTipMoved = errors.New("stored tip changed")
+
+// isTipMoved recognizes the error lock_momentum_tip raises (migration 019).
+func isTipMoved(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "NM001"
+}
+
+// beginRepair prepares the database for writes to momentums that are already
+// behind the tip. It keeps other processes from writing momentum data until
+// release is called, and rolls back the momentums still in the undo log: that
+// log holds copies of rows from before the repair, which a later rollback would
+// bring back. Catch-up indexes the removed momentums again. Returns the height
+// that is left.
+func (i *Indexer) beginRepair(ctx context.Context) (tip uint64, release func(), err error) {
+	conn, err := i.pool.Acquire(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	release = func() {
+		// Must also run after ctx is canceled. If it fails the connection is
+		// closed, which releases the lock as well.
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('nom_indexer.momentums'))`); unlockErr != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
+		conn.Release()
+	}
+	// The same lock as in lock_momentum_tip, held by the session.
+	if _, err = conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('nom_indexer.momentums'))`); err != nil {
+		release()
+		return 0, nil, fmt.Errorf("lock momentums: %w", err)
+	}
+	var removed int64
+	if err = conn.QueryRow(ctx, `SELECT rollback_journaled_momentums()`).Scan(&removed); err != nil {
+		release()
+		return 0, nil, fmt.Errorf("roll back recent momentums: %w", err)
+	}
+	if err = conn.QueryRow(ctx, `SELECT COALESCE(MAX(height), 0) FROM momentums`).Scan(&tip); err != nil {
+		release()
+		return 0, nil, fmt.Errorf("read tip: %w", err)
+	}
+	i.logger.Info("rolled back recent momentums before the repair; they are indexed again afterwards",
+		zap.Int64("momentums_removed", removed), zap.Uint64("tip", tip))
+	return tip, release, nil
+}
+
+// queueNodeStateRefresh queues re-reading the balances and tokens that the
+// momentums above ancestor wrote. The undo log cannot restore these exactly:
+// they are copied from the node's frontier, so the copy made at an earlier
+// height may already include the branch being abandoned.
+func (i *Indexer) queueNodeStateRefresh(ctx context.Context, batch *pgx.Batch, ancestor uint64) error {
+	addresses, tokens, err := i.repos.Momentum.NodeStateAbove(ctx, ancestor)
+	if err != nil {
+		return fmt.Errorf("list balances and tokens above %d: %w", ancestor, err)
+	}
+	for _, a := range addresses {
+		address, err := types.ParseAddress(a)
+		if err != nil {
+			return fmt.Errorf("stored address %q: %w", a, err)
+		}
+		i.repos.Balance.ZeroBatch(batch, a)
+		// Timestamp 0 keeps the stored one.
+		if err := i.updateBalance(batch, address, 0); err != nil {
+			return err
+		}
+	}
+	for _, t := range tokens {
+		zts, err := types.ParseZTS(t)
+		if err != nil {
+			return fmt.Errorf("stored token %q: %w", t, err)
+		}
+		token, err := i.client().TokenApi.GetByZts(zts)
+		if err != nil {
+			return fmt.Errorf("get token %s: %w", zts, err)
+		}
+		if token.TokenStandard == zts { // else it was issued on the abandoned branch
+			i.queueToken(batch, token)
+		}
+	}
+	return nil
 }
 
 // rollbackReorg is called when the node's momentum at tip.Height+1 does not
@@ -66,7 +156,11 @@ func (i *Indexer) rollbackReorg(ctx context.Context, tip *models.Momentum) error
 		return nil
 	}
 
-	removed, err := i.repos.Momentum.RollbackTo(ctx, ancestor)
+	refresh := &pgx.Batch{}
+	if err = i.queueNodeStateRefresh(ctx, refresh, ancestor); err != nil {
+		return fmt.Errorf("refresh node state for reorg at %d: %w", tip.Height, err)
+	}
+	removed, err := i.repos.Momentum.RollbackTo(ctx, ancestor, refresh)
 	if err != nil {
 		return fmt.Errorf("roll back reorg from %d to %d: %w", tip.Height, ancestor, err)
 	}

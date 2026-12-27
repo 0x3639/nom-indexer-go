@@ -65,6 +65,10 @@ func (f *fakeTxMomentumRepo) GetLatest(_ context.Context) (*models.Momentum, err
 	return f.latest, nil
 }
 
+func (f *fakeTxMomentumRepo) ListByHeightRange(context.Context, uint64, uint64, int) ([]*models.Momentum, error) {
+	return nil, f.err
+}
+
 func newTxStreamHarness(
 	t *testing.T, txRepo *fakeTxRepo, mom *fakeTxMomentumRepo,
 ) (wsURL string, signer *auth.Signer, hub *stream.Hub[*dto.AccountBlock], cleanup func()) {

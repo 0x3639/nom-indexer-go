@@ -14,8 +14,10 @@ import (
 	"github.com/0x3639/nom-indexer-go/internal/models"
 )
 
-// indexEmbeddedContracts handles indexing for embedded contract interactions
-func (i *Indexer) indexEmbeddedContracts(ctx context.Context, batch *pgx.Batch, block *api.AccountBlock, txData *models.TxData, m *api.Momentum) {
+// indexEmbeddedContracts handles indexing for embedded contract interactions.
+// newPillars collects the pillars registered in this momentum (name -> owner),
+// whose rows are only queued and so cannot be looked up yet.
+func (i *Indexer) indexEmbeddedContracts(ctx context.Context, batch *pgx.Batch, block *api.AccountBlock, txData *models.TxData, m *api.Momentum, newPillars map[string]string) {
 	if txData == nil {
 		return
 	}
@@ -24,7 +26,7 @@ func (i *Indexer) indexEmbeddedContracts(ctx context.Context, batch *pgx.Batch, 
 
 	switch address {
 	case models.PillarAddress:
-		i.indexPillarContract(ctx, batch, block, txData, m)
+		i.indexPillarContract(ctx, batch, block, txData, m, newPillars)
 	case models.StakeAddress:
 		i.indexStakeContract(ctx, batch, block, txData, m)
 	case models.SentinelAddress:
@@ -59,7 +61,7 @@ func (i *Indexer) contractTime(ctx context.Context, block *api.AccountBlock, m *
 }
 
 // indexPillarContract handles pillar contract events
-func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, block *api.AccountBlock, txData *models.TxData, m *api.Momentum) {
+func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, block *api.AccountBlock, txData *models.TxData, m *api.Momentum, newPillars map[string]string) {
 	method := txData.Method
 
 	switch method {
@@ -70,6 +72,7 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 		rewardAddress := txData.Inputs["rewardAddress"]
 		if name != "" && block.PairedAccountBlock != nil {
 			ownerAddress := block.PairedAccountBlock.Address.String()
+			newPillars[name] = ownerAddress
 			update := &models.PillarUpdate{
 				OwnerAddress:      ownerAddress,
 				ProducerAddress:   producerAddress,
@@ -130,7 +133,10 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 		// the previous open interval if any, then open a new one).
 		pillarName := txData.Inputs["name"]
 		if pillarName != "" && block.PairedAccountBlock != nil {
-			pillarOwner := i.resolvePillarOwner(ctx, pillarName, m.Height)
+			pillarOwner := newPillars[pillarName]
+			if pillarOwner == "" {
+				pillarOwner = i.resolvePillarOwner(ctx, pillarName, m.Height)
+			}
 			if pillarOwner == "" {
 				i.logger.Warn("delegation to unknown pillar not recorded",
 					zap.String("pillar", pillarName),

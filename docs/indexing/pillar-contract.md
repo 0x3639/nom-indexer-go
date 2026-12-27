@@ -27,11 +27,11 @@ Handler dispatch lives in `indexPillarContract` in
 
 - **Register / RegisterLegacy**
     - `pillar_updates`: append a row with the owner from `block.PairedAccountBlock.Address`.
-    - `pillars`: `InsertRegisteredBatch` writes the row, so votes, delegations and momentums in the same or following momentums can resolve the new pillar. Rank, weight and the rest arrive on the next `updateCachedData` tick.
+    - `pillars`: `InsertRegisteredBatch` writes the row, so later momentums can resolve the new pillar. `Delegate` calls in the same momentum find it through an in-memory list. Rank, weight and the rest arrive on the next `updateCachedData` tick.
 - **UpdatePillar**
     - `pillar_updates`: append a row. The owner is the sender of the call, because the contract accepts `UpdatePillar` only from the pillar's owner.
 - **Delegate**
-    - Looks up the target pillar's owner via `resolvePillarOwner(name, height)`: first `pillar_updates` as of that height, then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
+    - Looks up the target pillar's owner: first among the pillars registered earlier in the same momentum, then via `resolvePillarOwner(name, height)`, which reads `pillar_updates` as of that height and then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
     - `accounts.delegate` / `delegation_start_timestamp`: updated for the delegator (`block.PairedAccountBlock.Address`).
     - `delegations`: `CloseActiveBatch(delegator, ts)` + `OpenBatch(delegator, pillar_owner, ts)`.
 - **Undelegate**

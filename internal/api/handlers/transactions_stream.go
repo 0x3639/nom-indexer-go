@@ -30,15 +30,6 @@ type streamTxRepo interface {
 	) ([]*models.AccountBlock, error)
 }
 
-// streamLatestMomentumRepo is the subset of MomentumRepository the
-// transactions handler needs to bound a from_height replay window
-// against the chain tip. Reusing the existing interface from the
-// momentums handler would force a circular re-export; smaller interface
-// here is cleaner.
-type streamLatestMomentumRepo interface {
-	GetLatest(ctx context.Context) (*models.Momentum, error)
-}
-
 // TransactionsStream handles GET /api/v1/transactions/stream as a WebSocket.
 //
 // Auth (same as momentums/stream): Bearer header OR ?token= query
@@ -63,7 +54,7 @@ func TransactionsStream(
 	signer *auth.Signer,
 	hub *stream.Hub[*dto.AccountBlock],
 	txRepo streamTxRepo,
-	momentumRepo streamLatestMomentumRepo,
+	momentumRepo streamMomentumsRepo,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 1. Auth — header preferred, query-param fallback for browsers.
@@ -136,13 +127,6 @@ func TransactionsStream(
 	}
 }
 
-// txKey identifies one inclusion of an account block. After a chain
-// reorganization the same block usually lands in a different momentum, and
-// clients need the new momentum hash.
-func txKey(ab *dto.AccountBlock) string {
-	return ab.Hash + ab.MomentumHash
-}
-
 // replayTransactions issues a single range scan against account_blocks
 // from fromMomentumHeight up to the indexer's tip (capped). Writes
 // each row as a WS frame and records it in cursor, so the live loop can
@@ -152,11 +136,14 @@ func replayTransactions(
 	ctx context.Context,
 	conn *websocket.Conn,
 	txRepo streamTxRepo,
-	momentumRepo streamLatestMomentumRepo,
+	momentumRepo streamMomentumsRepo,
 	fromMomentumHeight int64,
 	addressFilter string,
 	cursor *streamCursor,
 ) error {
+	if err := cursor.assumeBelowFloor(ctx, momentumRepo); err != nil {
+		return err
+	}
 	latest, err := momentumRepo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -181,7 +168,7 @@ func replayTransactions(
 		if err := writeTxFrame(ctx, conn, frame); err != nil {
 			return err
 		}
-		cursor.markReplayed(uint64(frame.MomentumHeight), txKey(frame))
+		cursor.markReplayed(uint64(frame.MomentumHeight), frame.MomentumHash, frame.Hash)
 	}
 	return nil
 }
@@ -218,13 +205,13 @@ func runTxLive(
 			if addressFilter != "" && ab.Address != addressFilter && ab.ToAddress != addressFilter {
 				continue
 			}
-			if cursor.skip(uint64(ab.MomentumHeight), txKey(ab)) {
+			if cursor.skip(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash) {
 				continue
 			}
 			if err := writeTxFrame(ctx, conn, ab); err != nil {
 				return
 			}
-			cursor.markLive(uint64(ab.MomentumHeight), txKey(ab))
+			cursor.markLive(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash)
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

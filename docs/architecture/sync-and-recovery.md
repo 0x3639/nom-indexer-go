@@ -42,6 +42,9 @@ Key properties:
   makes `MAX(height)` a reliable cursor.
 - **Every momentum must build on the stored tip.** Height and previous hash
   are both checked before anything is written.
+- **One writer at a time.** Each momentum's transaction takes a database lock and
+  checks that the stored tip is still its predecessor. If another process moved
+  the tip, for example a [backfill](#backfill), `catchUp` reads it again.
 - **Genesis.** An empty database starts at height 1. Genesis has its own block
   type (`BlockTypeGenesisReceive = 1`) and uses the same code path.
 - **Cached data** (sentinels, projects, bridge) is refreshed by its own loops,
@@ -58,7 +61,9 @@ then:
 1. Compares the last 60 stored momentums (`undoWindow`) with the node's and
    finds the newest one both have.
 2. Calls the SQL function `rollback_momentums(height)`, which restores every
-   table the per-momentum transaction writes to its state at that height.
+   table the per-momentum transaction writes to its state at that height. In the
+   same transaction it stores the affected balances and tokens as the node now
+   reports them, because the old copies may include the abandoned branch.
 3. Returns to the catch-up, which indexes the new branch.
 
 The undo data is in [`momentum_undo`](../schema/momentum_undo.md). It is
@@ -147,7 +152,12 @@ Two parallel paths for filling gaps in `momentums`:
 The backfill query identifies both "missing height" gaps and
 "incomplete momentum" rows (`tx_count > 0 AND actual_account_blocks <
 tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
-that cannot be repaired are logged, and the backfill then returns an error. See
+that cannot be repaired are logged, and the backfill then returns an error.
+
+If there is anything to repair, the backfill holds the momentum lock for its
+whole run, so a running indexer waits. It first rolls back the momentums in the
+undo log, whose row copies predate the repair. The catch-up indexes them again.
+See
 [`docs/operations/backfill.md`](../operations/backfill.md).
 
 ## What can go wrong

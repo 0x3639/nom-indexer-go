@@ -62,7 +62,7 @@ docker compose up -d indexer
 echo 'BACKFILL_ON_STARTUP=true' >> .env
 docker compose up -d indexer
 
-# Option B: standalone tool while live sync continues.
+# Option B: standalone tool, without a restart. A running indexer waits for it.
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./cmd/backfill 2>&1 | tee backfill.log
 ```
@@ -86,7 +86,10 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
 docker compose start indexer
 ```
 
-The script replaces both tables in one transaction. Running it again is safe.
+The script replaces both tables in one transaction. Running it again is safe. It
+also removes the last 60 or so momentums, which the indexer indexes again after
+the start. If it reports contract sends without a parent block, fill the gaps
+first (playbook 3).
 
 ## 5. Vote counts wrong
 
@@ -100,7 +103,9 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
 docker compose start indexer
 ```
 
-The script replaces the whole table; it takes a few minutes on a busy DB.
+The script replaces the whole table; it takes a few minutes on a busy DB. Like
+the rewards script, it removes the last 60 or so momentums for the indexer to
+index again.
 
 ## 6. Bridge sync failing
 

@@ -1294,7 +1294,8 @@ one of:
   `opts.journal`, which records undo data for reorganizations.
 - The backfill (`Indexer.Backfill` or `cmd/backfill`), iterating missing
   heights. For a momentum that is stored but incomplete it passes the blocks
-  already present in `opts.indexedBlocks`, so they are not counted twice.
+  already present in `opts.indexedBlocks`, so they are not counted twice. Only
+  their links to other blocks are written again.
 
 The momentum carries its `Hash`, `Height`, `TimestampUnix`, `Producer`,
 and a `Content` slice of `api.AccountHeader` (each header has a `Hash`
@@ -1351,7 +1352,9 @@ For each block:
 7. **Update paired + descendant references.** Two follow-up `UPDATE`
    queries fix up `account_blocks.paired_account_block` and
    `descendant_of`. They run after every block of the momentum is inserted, so
-   the order of the blocks does not matter.
+   the order of the blocks does not matter. The pairing is written when the
+   receive block is indexed; what the node reports for a send may come from a
+   later, still replaceable momentum.
 8. **Dispatch to a contract handler.** If the block is a
    ContractReceive on an embedded contract and the contract accepted the call
    (see [rejected calls](../indexing/index.md#rejected-calls)),
@@ -1412,6 +1415,10 @@ tx.Commit(ctx)
 The batch runs each queued write against the open transaction. If any
 op returns an error, the entire transaction rolls back — no partial
 writes. The sync loop retries on error.
+
+During the catch-up, the batch starts with `lock_momentum_tip(height - 1)`. It
+waits for other processes that write momentums, and fails if the stored tip is no
+longer the previous momentum.
 
 The "first error wins" pattern means the failing op's error is
 returned, not the last; all remaining ops are still `Exec`'d to drain
@@ -1658,6 +1665,9 @@ Key properties:
   makes `MAX(height)` a reliable cursor.
 - **Every momentum must build on the stored tip.** Height and previous hash
   are both checked before anything is written.
+- **One writer at a time.** Each momentum's transaction takes a database lock and
+  checks that the stored tip is still its predecessor. If another process moved
+  the tip, for example a [backfill](#backfill), `catchUp` reads it again.
 - **Genesis.** An empty database starts at height 1. Genesis has its own block
   type (`BlockTypeGenesisReceive = 1`) and uses the same code path.
 - **Cached data** (sentinels, projects, bridge) is refreshed by its own loops,
@@ -1674,7 +1684,9 @@ then:
 1. Compares the last 60 stored momentums (`undoWindow`) with the node's and
    finds the newest one both have.
 2. Calls the SQL function `rollback_momentums(height)`, which restores every
-   table the per-momentum transaction writes to its state at that height.
+   table the per-momentum transaction writes to its state at that height. In the
+   same transaction it stores the affected balances and tokens as the node now
+   reports them, because the old copies may include the abandoned branch.
 3. Returns to the catch-up, which indexes the new branch.
 
 The undo data is in [`momentum_undo`](../schema/momentum_undo.md). It is
@@ -1763,7 +1775,12 @@ Two parallel paths for filling gaps in `momentums`:
 The backfill query identifies both "missing height" gaps and
 "incomplete momentum" rows (`tx_count > 0 AND actual_account_blocks <
 tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
-that cannot be repaired are logged, and the backfill then returns an error. See
+that cannot be repaired are logged, and the backfill then returns an error.
+
+If there is anything to repair, the backfill holds the momentum lock for its
+whole run, so a running indexer waits. It first rolls back the momentums in the
+undo log, whose row copies predate the repair. The catch-up indexes them again.
+See
 [`docs/operations/backfill.md`](../operations/backfill.md).
 
 ## What can go wrong
@@ -3495,7 +3512,7 @@ docker compose up -d postgres
 docker exec nom-indexer-postgres psql -U postgres -c 'CREATE DATABASE nom_indexer_test;'
 
 TEST_DATABASE_URL='postgres://postgres:<your-pw>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 The `TestMain` in
@@ -3720,7 +3737,12 @@ Stringifies arbitrary ABI values:
 - everything else → `fmt.Sprintf("%v", arg)`.
 
 This is lossy for binary inputs but matches the JSONB-friendly shape
-the rest of the schema expects.
+the rest of the schema expects. `account_blocks.data` always has the exact
+bytes.
+
+The PTLC inputs `pointLock`, `reclaimPointLock` and `signature` are an
+exception: `tryDecodeTxData` stores them hex-encoded, because public keys and
+signatures are never readable text.
 
 ## Where decoded data goes
 
@@ -4108,11 +4130,11 @@ Handler dispatch lives in `indexPillarContract` in
 
 - **Register / RegisterLegacy**
     - `pillar_updates`: append a row with the owner from `block.PairedAccountBlock.Address`.
-    - `pillars`: `InsertRegisteredBatch` writes the row, so votes, delegations and momentums in the same or following momentums can resolve the new pillar. Rank, weight and the rest arrive on the next `updateCachedData` tick.
+    - `pillars`: `InsertRegisteredBatch` writes the row, so later momentums can resolve the new pillar. `Delegate` calls in the same momentum find it through an in-memory list. Rank, weight and the rest arrive on the next `updateCachedData` tick.
 - **UpdatePillar**
     - `pillar_updates`: append a row. The owner is the sender of the call, because the contract accepts `UpdatePillar` only from the pillar's owner.
 - **Delegate**
-    - Looks up the target pillar's owner via `resolvePillarOwner(name, height)`: first `pillar_updates` as of that height, then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
+    - Looks up the target pillar's owner: first among the pillars registered earlier in the same momentum, then via `resolvePillarOwner(name, height)`, which reads `pillar_updates` as of that height and then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
     - `accounts.delegate` / `delegation_start_timestamp`: updated for the delegator (`block.PairedAccountBlock.Address`).
     - `delegations`: `CloseActiveBatch(delegator, ts)` + `OpenBatch(delegator, pillar_owner, ts)`.
 - **Undelegate**
@@ -4288,6 +4310,11 @@ total stays in step with the event rows. See
 `account_blocks` in one transaction, with the same rules as live indexing.
 [`scripts/backfill-rewards/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards)
 runs it. Stop the indexer first.
+
+It first rolls back the momentums still in the
+[undo log](../schema/momentum_undo.md), so that a later reorganization cannot
+bring back the old rows. The indexer indexes them again. It refuses to run if a
+contract send has no `descendant_of`, because the walk above would miss rewards.
 
 Run it once on any database written before migration 017. Earlier releases
 looked for direct sends from the reward contracts, so they missed the minted
@@ -5345,6 +5372,10 @@ and the new branch was indexed on top of them.
 The triggers do nothing unless the indexer turns them on for a transaction,
 which it does only for momentums near the node's frontier.
 
+Two more functions keep other writers safe: `lock_momentum_tip(expected_tip)`
+lets one process at a time write momentums, and `rollback_journaled_momentums()`
+is the first step of every repair.
+
 ## What's next
 
 No migration is currently in flight. The next likely candidates,
@@ -5486,7 +5517,9 @@ Use when: a fresh deploy onto a populated DB that was left behind by
 an older indexer release.
 
 Cost: scales with gap count. ~40 momentums/sec on a healthy
-local + remote stack. 10k gaps ≈ 4 minutes.
+local + remote stack. 10k gaps ≈ 4 minutes. If there are gaps, the last 60 or
+so momentums are also removed and indexed again (see
+[below](#how-a-backfill-and-a-running-indexer-interact)).
 
 Once done, remove or set `BACKFILL_ON_STARTUP=false` so subsequent
 restarts don't redo the scan.
@@ -5502,17 +5535,36 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./cmd/backfill 2>&1 | tee backfill.log
 ```
 
-Use when: you want to fill gaps **while** the indexer keeps syncing
-new blocks. Both processes share the DB. The backfill only handles heights
-below the stored maximum, and a height that is already stored cannot be inserted
-twice, so neither corrupts the other.
+Use when: you want to fill gaps without restarting the indexer. The tool does
+not run migrations, so after an upgrade start the new indexer first.
 
 The tool delegates to `indexer.Backfill` so the gap-finding query and
 processing path are shared with `BACKFILL_ON_STARTUP`. It exits with an error if
 some heights could not be repaired; the log names them.
 
-After filling gaps, run `scripts/backfill-rewards` (below). A reward whose claim
-was in a gap is not recognized while the later block is indexed.
+### How a backfill and a running indexer interact
+
+Only one process writes momentums at a time; a database lock enforces it. While
+the backfill runs, a running indexer waits, and new momentums do not appear.
+Afterwards it catches up. If you use the [watchdog](watchdog.md), a backfill
+longer than `stall_threshold` looks like a stall to it and can cause a
+failover. Disable it for a long backfill.
+
+Before the repair, the backfill rolls back the momentums that are still in the
+[undo log](../schema/momentum_undo.md), about the last 60, and the indexer
+indexes them again. Otherwise a later chain reorganization could bring back rows
+from before the repair.
+
+### After filling gaps
+
+- Run `scripts/backfill-rewards` (below). A reward whose claim was in a gap is
+  not recognized when the later payout is indexed first.
+- If a gap contained calls to the embedded contracts (pillars, delegations,
+  stakes, votes, tokens and so on), prefer a [reindex](#reindexing). The
+  backfill applies an old call to today's tables, so it can overwrite newer
+  state. For example, an old `Delegate` replaces the current one. Rows that were
+  derived while the call was missing also stay as they are, such as
+  `momentums.producer_name` for a pillar whose registration was in the gap.
 
 ## 3. One-shot scripts for specific data
 
@@ -5526,7 +5578,12 @@ re-running:
 | [`scripts/repair-votes/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) | Rebuilds `votes` from `account_blocks`: leaves out rejected votes and stores each vote under the pillar's owner address. Run once on a DB written before migration 017. |
 | [`scripts/phase-outreach/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/phase-outreach) | Operational query helper, not strictly a backfill. |
 
-Stop the indexer before running either of the first two.
+Stop the indexer before running either of the first two. They need migration 019,
+so start the upgraded indexer once before that. Both also roll back the momentums
+in the undo log; the indexer indexes them again when you start it.
+
+`backfill-rewards` refuses to run while `account_blocks` has gaps that would hide
+rewards. Fill the gaps first.
 
 Each script reads the same env vars as the indexer
 (`DATABASE_PASSWORD`, etc.); see the script's source for any
@@ -5575,18 +5632,22 @@ lists them. To reindex:
 
 1. Back up the database.
 2. Stop the indexer.
-3. Create a new, empty database and point the indexer at it. With the compose
-   stack:
+3. Create a new, empty database and point only the indexer at it. With the
+   compose stack:
 
     ```bash
-    docker exec nom-indexer-postgres createdb -U postgres nom_indexer_v2
-    # then set POSTGRES_DB=nom_indexer_v2 in .env
-    docker compose up -d indexer
+    docker exec nom-indexer-postgres sh -c 'createdb -U "$POSTGRES_USER" nom_indexer_v2'
+    POSTGRES_DB=nom_indexer_v2 docker compose up -d --no-deps indexer
     ```
 
-    It applies the migrations and syncs from height 1.
-4. Switch the API and MCP servers to the new database when it has caught up,
-   then drop the old one.
+    It applies the migrations and syncs from height 1. Leave `POSTGRES_DB` in
+    `.env` as it is for now, so the API and MCP servers keep serving the old
+    database. Until step 4, put `POSTGRES_DB=nom_indexer_v2` in front of every
+    `docker compose up` that touches the indexer. Without it, compose switches
+    the indexer back to the old database.
+4. When it has caught up, set `POSTGRES_DB=nom_indexer_v2` in `.env` and run
+   `docker compose up -d`. That moves the API and MCP servers over.
+5. Drop the old database once everything works.
 
 
 === docs/operations/backup-restore.md ===
@@ -5754,10 +5815,10 @@ docker compose up -d postgres indexer
 # Or the full stack including the read-only HTTP API and MCP containers:
 docker compose up -d
 
-# Or include a bundled local znnd node + snapshot bootstrap:
+# Or include a bundled local znnd node + snapshot bootstrap. First set
+# NODE_URL_WS=ws://znnd:35998 in .env, so the indexer talks to the bundled
+# node instead of the public test node — see znnd-bootstrap.md.
 docker compose --profile local-node up -d --build
-# (also set NODE_URL_WS=ws://znnd:35998 in .env so the indexer talks to
-#  the bundled node instead of the public test node — see znnd-bootstrap.md)
 ```
 
 The compose file:
@@ -5816,6 +5877,11 @@ docker compose up -d --build
    container — Postgres stays up if only the indexer changed.
 4. Watch logs: `docker logs nom-indexer -f`. Migrations run on startup;
    look for `migrations completed` with the expected version.
+5. Check whether the old rows need repair. An upgrade fixes the code, not
+   everything earlier releases wrote. When you cross migration 017, a
+   [reindex](backfill.md#reindexing) is recommended;
+   [known issues](../reference/known-issues.md#databases-written-before-migration-017)
+   lists what stays wrong without it.
 
 ## Production considerations
 
@@ -6457,7 +6523,7 @@ docker compose up -d indexer
 echo 'BACKFILL_ON_STARTUP=true' >> .env
 docker compose up -d indexer
 
-# Option B: standalone tool while live sync continues.
+# Option B: standalone tool, without a restart. A running indexer waits for it.
 DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
   GOWORK=off go run ./cmd/backfill 2>&1 | tee backfill.log
 ```
@@ -6481,7 +6547,10 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
 docker compose start indexer
 ```
 
-The script replaces both tables in one transaction. Running it again is safe.
+The script replaces both tables in one transaction. Running it again is safe. It
+also removes the last 60 or so momentums, which the indexer indexes again after
+the start. If it reports contract sends without a parent block, fill the gaps
+first (playbook 3).
 
 ## 5. Vote counts wrong
 
@@ -6495,7 +6564,9 @@ DATABASE_PASSWORD=<pw> DATABASE_ADDRESS=localhost \
 docker compose start indexer
 ```
 
-The script replaces the whole table; it takes a few minutes on a busy DB.
+The script replaces the whole table; it takes a few minutes on a busy DB. Like
+the rewards script, it removes the last 60 or so momentums for the indexer to
+index again.
 
 ## 6. Bridge sync failing
 
@@ -7393,9 +7464,9 @@ Common questions and the queries / files that answer them.
 
 `updateBalances` skips momentums with ≥1000 transactions (the
 `genesisBalanceUpdateThreshold` constant). Genesis is the obvious
-case. Use [`accounts.genesis_znn_balance`](../schema/accounts.md) /
-`genesis_qsr_balance` for genesis seeds, and the live RPC for current
-balances on rarely-touched addresses.
+case. Use the live RPC for current balances on rarely-touched addresses.
+[Genesis balances are not recorded](known-issues.md#genesis-balances-are-not-recorded)
+anywhere.
 
 ## Why does `tokens.holder_count` lag?
 
@@ -7763,6 +7834,22 @@ sends/receives) remain accurate.
 **Mitigation:** None today. See
 [`schema/balances.md`](../schema/balances.md).
 
+## Genesis balances are not recorded
+
+**What:** `accounts.genesis_znn_balance` and `genesis_qsr_balance` are always
+`0`. Funds from genesis are also missing from `znn_received` and
+`qsr_received`.
+
+**Why:** The indexer reads the amount of the genesis receive blocks, but nodes
+report `0` there. Genesis balances are part of the network configuration, not of
+the blocks.
+
+**Affected:** An address that received funds only at genesis and has not been
+active since has no [`balances`](../schema/balances.md) row.
+
+**Mitigation:** Ask the node for the current balance
+(`ledger.getAccountInfoByAddress`).
+
 ## Databases written before migration 017
 
 **What:** Earlier releases stored some data wrongly. The current code is
@@ -7783,6 +7870,7 @@ correct, but upgrading does not repair every existing row.
 | `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
 | Rows from momentums a reorganization replaced | Reindex |
 | PTLCs created before the upgrade | Reindex |
+| Contract calls in momentums that were skipped or incomplete | Reindex; a [backfill](../operations/backfill.md#after-filling-gaps) restores the blocks but not always the state |
 
 **Status:** Fixed. [Reindexing](../operations/backfill.md#reindexing) repairs
 everything in one go and is the recommended path.
@@ -8024,7 +8112,7 @@ transaction counter that mirrors the `/transactions` row count.
 | `public_key` | `TEXT` | YES | — | Hex public key (set the first time we see a send from this address). |
 | `delegate` | `TEXT` | NO | `''` | Current pillar owner address; empty when undelegated. |
 | `delegation_start_timestamp` | `BIGINT` | NO | `0` | Unix seconds when the current delegation began. |
-| `genesis_znn_balance` | `BIGINT` | NO | `0` | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
+| `genesis_znn_balance` | `BIGINT` | NO | `0` | Always `0`, see [known issues](../reference/known-issues.md#genesis-balances-are-not-recorded). int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
 | `genesis_qsr_balance` | `BIGINT` | NO | `0` | Same. |
 | `znn_sent` | `BIGINT` | NO | `0` | Running ZNN total this account has sent. |
 | `znn_received` | `BIGINT` | NO | `0` | Running ZNN total received. |
@@ -8072,7 +8160,8 @@ transaction counter that mirrors the `/transactions` row count.
   that only ever appear as `to_address` (sends not yet claimed), so their
   counters survive a future API lookup.
 - **Genesis seed** — at `m.Height == 1`, `SetGenesisBalanceBatch` records
-  the genesis ZNN/QSR balance from the receive amount.
+  the genesis ZNN/QSR balance from the receive amount. Nodes report `0` for it, so
+  the columns [stay `0`](../reference/known-issues.md#genesis-balances-are-not-recorded).
 - **Delegation** — `UpdateDelegateBatch` from the Pillar `Delegate` /
   `Undelegate` handlers in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
@@ -8094,10 +8183,8 @@ transaction counter that mirrors the `/transactions` row count.
 - The flow columns are **monotonic running totals**, not point-in-time
   balances. To get a current balance use [`balances`](balances.md) which
   reflects the node's authoritative value.
-- `genesis_*_balance` is only seeded for addresses that received a genesis
-  block (i.e., were funded at chain creation). For newly created addresses,
-  these columns stay at 0 — that does not mean "lost balance", just "not
-  in genesis".
+- `genesis_*_balance` is always `0`, also for addresses funded at genesis. It does
+  not mean that an address had no genesis funds.
 - `first_active_at` / `last_active_at` use `NULL`, not `0`, for "never
   observed". Other timestamp columns in the schema use `0` for "unset"; this
   one is the exception because monotonic MIN/MAX of `NULL` and a real value
@@ -8152,7 +8239,11 @@ calls `GetAccountInfoByAddress` for every address touched by the current
 momentum (limited to momentums with fewer than
 `genesisBalanceUpdateThreshold` transactions — 1000 — for performance).
 Each balance returned is upserted with `last_updated_timestamp` set to the
-momentum's timestamp.
+momentum's timestamp, unless the stored one is later.
+
+After a [chain reorganization](../architecture/sync-and-recovery.md#chain-reorganizations)
+the balances of every address in the abandoned momentums are read from the node
+again. Those the node no longer reports are set to 0.
 
 ## Read patterns
 
@@ -8170,9 +8261,9 @@ momentum's timestamp.
   updates entirely (see `genesisBalanceUpdateThreshold` in `processor.go`).
   Check `last_updated_timestamp` to see when the row was last refreshed.
 - **Genesis is intentionally skipped.** The genesis momentum had > 1000
-  txs, so this table doesn't carry genesis balances. Use
-  [`accounts.genesis_znn_balance`](accounts.md) / `genesis_qsr_balance` for
-  that.
+  txs, so this table doesn't carry genesis balances. `accounts` does not have
+  them either, see
+  [known issues](../reference/known-issues.md#genesis-balances-are-not-recorded).
 - The indexer does not explicitly delete or filter zero-balance rows.
   Holder-count queries always use `balance > 0`, so a retained zero row
   does not count as a holder.
@@ -9477,6 +9568,11 @@ for how it is used.
 - `rollback_momentums(target_height)` applies the entries above the target in
   reverse order and deletes them. It raises an error, and changes nothing, if
   the log does not cover the whole range.
+- `rollback_journaled_momentums()` rolls back every momentum the log covers.
+  Repairs call it first (see [Gotchas](#gotchas)).
+- `lock_momentum_tip(expected_tip)` makes the transactions that write momentums
+  wait for each other. It raises `NM001` if the stored tip has changed. The
+  rollback functions and `Indexer.Backfill` take the same advisory lock.
 
 ## Read patterns
 
@@ -9484,6 +9580,12 @@ None for consumers.
 
 ## Gotchas
 
+- **Repairing old rows?** Call `rollback_journaled_momentums()` first, in the
+  same transaction. The log holds copies of rows from before the repair, and a
+  later rollback would restore them.
+- `balances` and `tokens` are copied from the node's current state, so an old copy
+  may already include the abandoned branch. `rollbackReorg` therefore reads the
+  affected addresses and tokens from the node again.
 - Writes made by the bridge, cached-data and cron loops are not journaled. They
   are refreshed from the node anyway. If such a loop updated a row after the
   journaled change, a rollback restores the older values until the next refresh.
@@ -16406,7 +16508,7 @@ Set the env var and run:
 
 ```bash
 TEST_DATABASE_URL='postgres://postgres:<your-password>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./internal/repository/...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 ## Standalone disposable instance
@@ -16421,7 +16523,7 @@ docker run --rm -d \
   postgres:16-alpine
 
 TEST_DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' \
-  GOWORK=off go test -tags integration ./internal/repository/...
+  GOWORK=off go test -p 1 -tags integration ./...
 
 docker stop nom-indexer-test-db
 ```
@@ -16481,6 +16583,9 @@ that means they can't safely run in parallel inside the same process.
 so this works without explicit synchronization. Don't add
 `t.Parallel()` to integration tests.
 
+Different packages do run at the same time by default, and they would truncate
+each other's rows. Pass `-p 1` when a run covers more than one package.
+
 If you genuinely need parallel integration testing, the right move is
 multiple separate DBs (e.g., `nom_indexer_test_1`, `_2`, …) and an
 env-var-driven dispatcher. Not worth it today.
@@ -16502,7 +16607,7 @@ a build tag and a live database.
 | Tier | Build tag | Needs DB? | Where |
 |---|---|---|---|
 | Unit | (none) | No | Co-located `_test.go` files. |
-| Integration | `//go:build integration` | Yes — a fresh Postgres | `internal/repository/integration*_test.go` |
+| Integration | `//go:build integration` | Yes — a fresh Postgres | `internal/repository`, `internal/indexer`, `internal/database`, `scripts/repair-votes` |
 
 Run:
 
@@ -16512,7 +16617,7 @@ GOWORK=off go test ./...
 
 # Unit + integration:
 TEST_DATABASE_URL='postgres://postgres:<pw>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 The build tag means integration tests are invisible to `go build ./...`
@@ -16537,6 +16642,9 @@ is passed.
 - `ON CONFLICT` semantics (idempotency).
 - Singleton invariants (`row_id = 1` check on bridge tables).
 - Cross-table dependencies via the migration-driven schema.
+- The whole path from node to database, against a fake node that serves a
+  scripted chain: reorganizations, backfills and reward chains —
+  [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go).
 
 Each integration test calls `newTestDB(t)` which truncates every table
 before returning the shared pool. Migrations run once per process via
@@ -16544,8 +16652,8 @@ before returning the shared pool. Migrations run once per process via
 
 ## What's *not* tested today
 
-- The live RPC path. The indexer assumes the node responds with valid
-  data; we don't fake or record RPC interactions.
+- A real node. The fake node only covers the RPC methods the scripted chains
+  need.
 - The subscription loop. Connection drops and re-subscription are
   exercised manually against a real node; there's no harness.
 - The cron loops. The pure-logic helpers are tested; the actual ticker

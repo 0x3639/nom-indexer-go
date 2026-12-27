@@ -67,12 +67,30 @@ func (r *RewardRepository) InsertRewardTransactionBatch(batch *pgx.Batch, rt *mo
 // same rules as live indexing (see AccountBlockRepository.GetRewardSource and
 // PillarRepository.IsWithdrawAddress). Returns the number of reward
 // transactions written.
+//
+// It first rolls back the momentums still in the undo log; the indexer indexes
+// them again. It refuses to run if account_blocks lacks the links it follows.
 func (r *RewardRepository) Rebuild(ctx context.Context) (int64, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err = tx.Exec(ctx, `SELECT rollback_journaled_momentums()`); err != nil {
+		return 0, fmt.Errorf("roll back recent momentums: %w", err)
+	}
+	// Every contract send descends from a contract receive.
+	var unlinked int64
+	if err = tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM account_blocks
+		WHERE block_type = 4 AND COALESCE(descendant_of, '') = ''`).Scan(&unlinked); err != nil {
+		return 0, fmt.Errorf("check block links: %w", err)
+	}
+	if unlinked > 0 {
+		return 0, fmt.Errorf("%d contract sends have no parent block, so rewards would be missed: "+
+			"fill the gaps with cmd/backfill first, or reindex", unlinked)
+	}
 
 	if _, err = tx.Exec(ctx, `TRUNCATE reward_transactions, cumulative_rewards`); err != nil {
 		return 0, fmt.Errorf("clear reward tables: %w", err)

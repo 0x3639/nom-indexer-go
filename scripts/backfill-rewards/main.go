@@ -6,7 +6,8 @@
 // and missed the real payouts, which are minted by the token contract.
 //
 // Stop the indexer first. The rebuild replaces both tables in one transaction,
-// so it can be repeated safely, but rewards indexed while it runs would be lost.
+// so it can be repeated safely. It also rolls back the most recent momentums
+// (those in the undo log), which the indexer indexes again when it starts.
 //
 // Usage:
 //

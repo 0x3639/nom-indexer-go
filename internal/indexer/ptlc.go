@@ -65,23 +65,20 @@ func (i *Indexer) indexPtlcContract(batch *pgx.Batch, block *api.AccountBlock, t
 				"ptlc amount overflow", zap.String("ptlcID", id)),
 			ExpirationTimestamp: i.parsePtlcInt(id, "expirationTime", in["expirationTime"]),
 			PointType:           int16(i.parsePtlcInt(id, "pointType", in["pointType"])),
-			// Locks and signatures are ABI `bytes`: formatArg returns them as
-			// raw byte strings, so they are always hex-encoded here.
-			PointLock:                 bytesToHex([]byte(in["pointLock"])),
+			// tryDecodeTxData has already hex-encoded locks and signatures.
+			PointLock:                 in["pointLock"],
 			ReclaimPointType:          reclaimType,
-			ReclaimPointLock:          bytesToHex([]byte(in["reclaimPointLock"])),
+			ReclaimPointLock:          in["reclaimPointLock"],
 			Status:                    int16(models.PtlcStatusActive),
 			CreationMomentumHeight:    height,
 			CreationMomentumTimestamp: ts,
 		})
 
 	case "Unlock", "ProxyUnlock":
-		i.repos.Ptlc.SettleBatch(batch, in["id"], int16(models.PtlcStatusUnlocked),
-			bytesToHex([]byte(in["signature"])), height, ts)
+		i.repos.Ptlc.SettleBatch(batch, in["id"], int16(models.PtlcStatusUnlocked), in["signature"], height, ts)
 
 	case "Reclaim", "ReclaimWithSignature":
-		i.repos.Ptlc.SettleBatch(batch, in["id"], int16(models.PtlcStatusReclaimed),
-			bytesToHex([]byte(in["signature"])), height, ts)
+		i.repos.Ptlc.SettleBatch(batch, in["id"], int16(models.PtlcStatusReclaimed), in["signature"], height, ts)
 	}
 }
 

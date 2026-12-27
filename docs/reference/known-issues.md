@@ -43,6 +43,22 @@ sends/receives) remain accurate.
 **Mitigation:** None today. See
 [`schema/balances.md`](../schema/balances.md).
 
+## Genesis balances are not recorded
+
+**What:** `accounts.genesis_znn_balance` and `genesis_qsr_balance` are always
+`0`. Funds from genesis are also missing from `znn_received` and
+`qsr_received`.
+
+**Why:** The indexer reads the amount of the genesis receive blocks, but nodes
+report `0` there. Genesis balances are part of the network configuration, not of
+the blocks.
+
+**Affected:** An address that received funds only at genesis and has not been
+active since has no [`balances`](../schema/balances.md) row.
+
+**Mitigation:** Ask the node for the current balance
+(`ledger.getAccountInfoByAddress`).
+
 ## Databases written before migration 017
 
 **What:** Earlier releases stored some data wrongly. The current code is
@@ -63,6 +79,7 @@ correct, but upgrading does not repair every existing row.
 | `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
 | Rows from momentums a reorganization replaced | Reindex |
 | PTLCs created before the upgrade | Reindex |
+| Contract calls in momentums that were skipped or incomplete | Reindex; a [backfill](../operations/backfill.md#after-filling-gaps) restores the blocks but not always the state |
 
 **Status:** Fixed. [Reindexing](../operations/backfill.md#reindexing) repairs
 everything in one go and is the recommended path.
