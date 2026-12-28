@@ -18,7 +18,13 @@ func NewPillarRepository(pool *pgxpool.Pool) *PillarRepository {
 	return &PillarRepository{pool: pool}
 }
 
-// Upsert inserts or updates a pillar
+// justRevoked holds for a pillar whose revocation was indexed in the last ten
+// minutes: a list of active pillars that still has it may have been fetched
+// earlier and must not undo it.
+const justRevoked = `(pillars.is_revoked AND pillars.name = EXCLUDED.name
+				AND pillars.revoke_timestamp > EXTRACT(EPOCH FROM now()) - 600)`
+
+// Upsert inserts or updates a pillar from the node's list of active pillars.
 func (r *PillarRepository) Upsert(ctx context.Context, p *models.Pillar) error {
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO pillars (owner_address, producer_address, withdraw_address, name, rank,
@@ -34,36 +40,43 @@ func (r *PillarRepository) Upsert(ctx context.Context, p *models.Pillar) error {
 			give_delegate_reward_percentage = EXCLUDED.give_delegate_reward_percentage,
 			is_revocable = EXCLUDED.is_revocable,
 			revoke_cooldown = EXCLUDED.revoke_cooldown,
-			revoke_timestamp = EXCLUDED.revoke_timestamp,
+			revoke_timestamp = CASE WHEN `+justRevoked+` THEN pillars.revoke_timestamp ELSE EXCLUDED.revoke_timestamp END,
 			weight = EXCLUDED.weight,
 			epoch_produced_momentums = EXCLUDED.epoch_produced_momentums,
-			epoch_expected_momentums = EXCLUDED.epoch_expected_momentums`,
+			epoch_expected_momentums = EXCLUDED.epoch_expected_momentums,
+			is_revoked = `+justRevoked,
 		p.OwnerAddress, p.ProducerAddress, p.WithdrawAddress, p.Name, p.Rank,
 		p.GiveMomentumRewardPercentage, p.GiveDelegateRewardPercentage, p.IsRevocable,
 		p.RevokeCooldown, p.RevokeTimestamp, p.Weight, p.EpochProducedMomentums, p.EpochExpectedMomentums)
 	return err
 }
 
-// UpdateSpawnInfo updates the spawn timestamp and slot cost
-func (r *PillarRepository) UpdateSpawnInfo(ctx context.Context, ownerAddress string, spawnTimestamp int64, slotCostQsr int64) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE pillars SET spawn_timestamp = $2, slot_cost_qsr = $3
-		WHERE owner_address = $1`,
-		ownerAddress, spawnTimestamp, slotCostQsr)
-	return err
-}
-
-// UpdateSpawnInfoBatch adds a spawn info update to a batch
-func (r *PillarRepository) UpdateSpawnInfoBatch(batch *pgx.Batch, ownerAddress string, spawnTimestamp int64, slotCostQsr int64) {
+// InsertRegisteredBatch records a pillar registration. The row normally does
+// not exist yet: the refresh from the node, which owns every other column, only
+// runs every few minutes. Pillar names are never reused, so a row under another
+// name belongs to a different pillar of the same owner and only takes the new
+// spawn info if that pillar is already revoked.
+func (r *PillarRepository) InsertRegisteredBatch(batch *pgx.Batch, p *models.Pillar) {
 	batch.Queue(`
-		UPDATE pillars SET spawn_timestamp = $2, slot_cost_qsr = $3
-		WHERE owner_address = $1`,
-		ownerAddress, spawnTimestamp, slotCostQsr)
+		INSERT INTO pillars (owner_address, producer_address, withdraw_address, name, rank,
+			give_momentum_reward_percentage, give_delegate_reward_percentage, is_revocable,
+			revoke_cooldown, revoke_timestamp, weight, epoch_produced_momentums, epoch_expected_momentums,
+			slot_cost_qsr, spawn_timestamp, voting_activity, produced_momentum_count, is_revoked)
+		VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(rank) + 1, 0) FROM pillars WHERE NOT is_revoked),
+			$5, $6, false, 0, 0, 0, 0, 0, $7, $8, 0, 0, false)
+		ON CONFLICT (owner_address) DO UPDATE SET
+			slot_cost_qsr = EXCLUDED.slot_cost_qsr,
+			spawn_timestamp = EXCLUDED.spawn_timestamp
+		WHERE pillars.name = EXCLUDED.name OR pillars.is_revoked`,
+		p.OwnerAddress, p.ProducerAddress, p.WithdrawAddress, p.Name,
+		p.GiveMomentumRewardPercentage, p.GiveDelegateRewardPercentage,
+		p.SlotCostQsr, p.SpawnTimestamp)
 }
 
 // SetAsRevoked marks an existing pillar as revoked. Historical fields are
 // preserved so queries against revoked pillars still have meaningful data;
-// only is_revoked and revoke_timestamp are touched.
+// only is_revoked and revoke_timestamp are touched. A row holding another
+// pillar of the same owner is left alone.
 //
 // If the pillar row doesn't exist yet (rare — would mean we observed a Revoke
 // before a Register/cached-data sync), insert a minimal row so the revocation
@@ -77,7 +90,8 @@ func (r *PillarRepository) SetAsRevoked(ctx context.Context, ownerAddress, name 
 		VALUES ($1, '', '', $2, 0, 0, 0, false, 0, $3, 0, 0, 0, 0, 0, 0, 0, true)
 		ON CONFLICT (owner_address) DO UPDATE SET
 			revoke_timestamp = EXCLUDED.revoke_timestamp,
-			is_revoked = true`,
+			is_revoked = true
+		WHERE pillars.name = EXCLUDED.name`,
 		ownerAddress, name, revokeTimestamp)
 	return err
 }
@@ -92,7 +106,8 @@ func (r *PillarRepository) SetAsRevokedBatch(batch *pgx.Batch, ownerAddress, nam
 		VALUES ($1, '', '', $2, 0, 0, 0, false, 0, $3, 0, 0, 0, 0, 0, 0, 0, true)
 		ON CONFLICT (owner_address) DO UPDATE SET
 			revoke_timestamp = EXCLUDED.revoke_timestamp,
-			is_revoked = true`,
+			is_revoked = true
+		WHERE pillars.name = EXCLUDED.name`,
 		ownerAddress, name, revokeTimestamp)
 }
 
@@ -184,18 +199,23 @@ func (r *PillarRepository) GetSpawnTimestampByOwner(ctx context.Context, ownerAd
 	return timestamp, nil
 }
 
-// IsWithdrawAddress reports whether the given address is the withdraw
-// address of any current pillar OR appears as a historical withdraw address
-// in pillar_updates. Used by the reward classifier to distinguish a pillar's
-// own reward receipt from a delegator's.
-func (r *PillarRepository) IsWithdrawAddress(ctx context.Context, address string) (bool, error) {
+// isWithdrawAddress returns an SQL condition: is address the withdraw address of
+// some pillar, or was it one, before the momentum at height? pillar_updates has
+// that history. Pillars that exist since genesis have no entry for their original
+// address, so an address in pillars that no update ever set counts from the start.
+func isWithdrawAddress(address, height string) string {
+	return `(EXISTS (SELECT 1 FROM pillar_updates u
+			WHERE u.withdraw_address = ` + address + ` AND u.momentum_height < ` + height + `)
+		OR (EXISTS (SELECT 1 FROM pillars p WHERE p.withdraw_address = ` + address + `)
+			AND NOT EXISTS (SELECT 1 FROM pillar_updates u WHERE u.withdraw_address = ` + address + `)))`
+}
+
+// IsWithdrawAddress reports whether address was a pillar's withdraw address
+// before the momentum at height. The reward classifier uses it to tell a pillar's
+// own reward from a delegator's.
+func (r *PillarRepository) IsWithdrawAddress(ctx context.Context, address string, height uint64) (bool, error) {
 	var exists bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM pillars WHERE withdraw_address = $1
-			UNION
-			SELECT 1 FROM pillar_updates WHERE withdraw_address = $1
-		)`, address).Scan(&exists)
+	err := r.pool.QueryRow(ctx, `SELECT `+isWithdrawAddress("$1", "$2"), address, int64(height)).Scan(&exists)
 	return exists, err
 }
 
@@ -338,5 +358,5 @@ func (r *PillarRepository) GetAll(ctx context.Context) ([]*models.Pillar, error)
 		}
 		pillars = append(pillars, &p)
 	}
-	return pillars, nil
+	return pillars, rows.Err()
 }

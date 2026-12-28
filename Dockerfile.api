@@ -1,7 +1,7 @@
 # Build stage — CGO disabled. The API never imports go-zenon (which
 # pulls in secp256k1 via CGO), only the indexer does. A CGO-free build
 # produces a ~15MB static binary and a smaller runtime image.
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 

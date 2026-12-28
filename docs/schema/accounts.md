@@ -20,7 +20,7 @@ transaction counter that mirrors the `/transactions` row count.
 | `public_key` | `TEXT` | YES | — | Hex public key (set the first time we see a send from this address). |
 | `delegate` | `TEXT` | NO | `''` | Current pillar owner address; empty when undelegated. |
 | `delegation_start_timestamp` | `BIGINT` | NO | `0` | Unix seconds when the current delegation began. |
-| `genesis_znn_balance` | `BIGINT` | NO | `0` | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
+| `genesis_znn_balance` | `BIGINT` | NO | `0` | Always `0`, see [known issues](../reference/known-issues.md#genesis-balances-are-not-recorded). int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
 | `genesis_qsr_balance` | `BIGINT` | NO | `0` | Same. |
 | `znn_sent` | `BIGINT` | NO | `0` | Running ZNN total this account has sent. |
 | `znn_received` | `BIGINT` | NO | `0` | Running ZNN total received. |
@@ -58,7 +58,8 @@ transaction counter that mirrors the `/transactions` row count.
   increment the relevant `znn_*` / `qsr_*` column and update
   `first_active_at` (MIN) / `last_active_at` (MAX) atomically. Only ZNN and
   QSR token standards write to the flow columns; other tokens update activity
-  only.
+  only. A receive block carries no amount of its own, so the received amount
+  and token come from the paired send block.
 - **`tx_count` + `first_seen` / `last_seen`** — `BumpTxCountBatch` in the
   same file. Called once per role the address plays in each block (sender +
   recipient, deduped for self-sends), so the counter matches the
@@ -67,7 +68,8 @@ transaction counter that mirrors the `/transactions` row count.
   that only ever appear as `to_address` (sends not yet claimed), so their
   counters survive a future API lookup.
 - **Genesis seed** — at `m.Height == 1`, `SetGenesisBalanceBatch` records
-  the genesis ZNN/QSR balance from the receive amount.
+  the genesis ZNN/QSR balance from the receive amount. Nodes report `0` for it, so
+  the columns [stay `0`](../reference/known-issues.md#genesis-balances-are-not-recorded).
 - **Delegation** — `UpdateDelegateBatch` from the Pillar `Delegate` /
   `Undelegate` handlers in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
@@ -89,10 +91,8 @@ transaction counter that mirrors the `/transactions` row count.
 - The flow columns are **monotonic running totals**, not point-in-time
   balances. To get a current balance use [`balances`](balances.md) which
   reflects the node's authoritative value.
-- `genesis_*_balance` is only seeded for addresses that received a genesis
-  block (i.e., were funded at chain creation). For newly created addresses,
-  these columns stay at 0 — that does not mean "lost balance", just "not
-  in genesis".
+- `genesis_*_balance` is always `0`, also for addresses funded at genesis. It does
+  not mean that an address had no genesis funds.
 - `first_active_at` / `last_active_at` use `NULL`, not `0`, for "never
   observed". Other timestamp columns in the schema use `0` for "unset"; this
   one is the exception because monotonic MIN/MAX of `NULL` and a real value

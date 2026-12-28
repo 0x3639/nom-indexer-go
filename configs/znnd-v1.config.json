@@ -1,0 +1,7 @@
+{
+    "RPC": {
+        "HTTPHost": "0.0.0.0",
+        "WSHost": "0.0.0.0",
+        "HTTPVirtualHosts": ["*"]
+    }
+}

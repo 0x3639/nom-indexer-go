@@ -52,16 +52,20 @@ their historical fields preserved.
 
 - **`UpsertBatch`** from `updateCachedData` in
   [`internal/indexer/indexer.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/indexer.go),
-  refreshing the full pillar set every 5 minutes.
-- **`UpdateSpawnInfoBatch`** during a Register block when a descendant burn
-  carries the slot QSR cost (in `embedded.go`'s pillar handler).
+  refreshing the full pillar set every 5 minutes. A row revoked under the same
+  name in the last 10 minutes stays revoked, because the node's list may be
+  older than the revocation.
+- **`InsertRegisteredBatch`** from the Pillar `Register` / `RegisterLegacy`
+  handler, so a new pillar appears in the momentum that registered it. It
+  records `spawn_timestamp` and the QSR slot cost burned by the call.
 - **`IncrementMomentumCountBatch`** every time a block whose producer is
   this pillar is processed.
 - **`UpdateVotingActivity`** from the cron loop in
   [`internal/indexer/cron.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/cron.go).
 - **`SetAsRevokedBatch`** from the Pillar `Revoke` handler — sets
   `is_revoked = true` and `revoke_timestamp`, **preserving** other fields
-  (producer/withdraw/rank/momentum count). See
+  (producer/withdraw/rank/momentum count). It only touches the row if the
+  revoked pillar's name matches. See
   [`docs/reference/known-issues.md`](../reference/known-issues.md) for the
   prior buggy behavior that wiped history.
 
@@ -76,6 +80,9 @@ their historical fields preserved.
 
 ## Gotchas
 
+- One address can own several pillars, but the primary key is `owner_address`,
+  so they share a single row. See
+  [`known-issues.md`](../reference/known-issues.md).
 - Revoked pillars stay in this table — filter on `is_revoked = false` for
   active sets.
 - `voting_activity` is refreshed on cron tick (default 10 min); freshly

@@ -25,7 +25,7 @@ func (r *BalanceRepository) Upsert(ctx context.Context, b *models.Balance) error
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (address, token_standard) DO UPDATE SET
 			balance = EXCLUDED.balance,
-			last_updated_timestamp = EXCLUDED.last_updated_timestamp`,
+			last_updated_timestamp = GREATEST(balances.last_updated_timestamp, EXCLUDED.last_updated_timestamp)`,
 		b.Address, b.TokenStandard, b.Balance, b.LastUpdatedTimestamp)
 	return err
 }
@@ -37,8 +37,14 @@ func (r *BalanceRepository) UpsertBatch(batch *pgx.Batch, b *models.Balance) {
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (address, token_standard) DO UPDATE SET
 			balance = EXCLUDED.balance,
-			last_updated_timestamp = EXCLUDED.last_updated_timestamp`,
+			last_updated_timestamp = GREATEST(balances.last_updated_timestamp, EXCLUDED.last_updated_timestamp)`,
 		b.Address, b.TokenStandard, b.Balance, b.LastUpdatedTimestamp)
+}
+
+// ZeroBatch queues setting all stored balances of an address to zero, for a
+// caller that then upserts the ones the node reports.
+func (r *BalanceRepository) ZeroBatch(batch *pgx.Batch, address string) {
+	batch.Queue(`UPDATE balances SET balance = 0 WHERE address = $1`, address)
 }
 
 // GetByAddressAndToken retrieves a balance by address and token standard

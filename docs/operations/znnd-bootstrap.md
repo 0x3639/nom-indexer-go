@@ -72,6 +72,27 @@ message and exit 0, and znnd will sync from block 0 (slow).
 - Exposes `35995/tcp+udp` on the host (P2P). RPC (35997) and WS (35998)
   stay internal to the `nom-indexer` docker network.
 
+## Running go-zenon-v1
+
+The indexer also works with
+[go-zenon-v1](https://github.com/zenon-network/go-zenon-v1), the rewritten node. It is
+a separate profile:
+
+```bash
+# In .env: NODE_URL_WS=ws://znnd-v1:35998
+docker compose --profile local-node-v1 up -d --build
+docker compose --profile local-node-v1 logs -f znnd-v1
+```
+
+- The image is built from `Dockerfile.znnd-v1`, at the git ref in
+  `ZNND_V1_GIT_REF` (default `dev`, until `dev` is merged to `main`).
+- `configs/znnd-v1.config.json` opens the RPC server to the compose network. By
+  default go-zenon-v1 listens on `127.0.0.1` only and refuses unknown host
+  names.
+- It has its own storage format, so it uses its own volume (`znnd_v1_data`) and
+  always syncs from genesis. The snapshots above do not work with it.
+- Both profiles publish P2P port 35995, so run one or the other.
+
 ## Volume layout
 
 The `znnd_data` named volume holds chain data shared between the two

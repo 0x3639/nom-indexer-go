@@ -2,7 +2,7 @@
 # (which pulls in secp256k1 via CGO); only the indexer does. A CGO-free
 # build produces a ~15 MB static binary and a smaller runtime image.
 # Same shape as Dockerfile.api so operators have one mental model.
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 

@@ -34,7 +34,10 @@ This shape is what lands in
 3. Try the **Common** ABI first — methods like `CollectReward`,
    `WithdrawQsr` live there.
 4. On miss, switch on `ToAddress` to pick the contract-specific ABI
-   (`embedded.Plasma`, `embedded.Pillar`, `embedded.Token`, etc.).
+   (`embedded.Plasma`, `embedded.Pillar`, `embedded.Token`, etc.). The SDK
+   does not ship the go-zenon-v1 additions, so
+   [`internal/indexer/ptlc.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/ptlc.go)
+   defines the PTLC ABI and Plasma's `SetVariables`.
 5. `tryDecodeFromAbi(data, abi)` walks the ABI's function entries:
     - Match the first 4 bytes of `data` against the entry's
       `EncodeSignature()[:4]`.
@@ -52,7 +55,12 @@ Stringifies arbitrary ABI values:
 - everything else → `fmt.Sprintf("%v", arg)`.
 
 This is lossy for binary inputs but matches the JSONB-friendly shape
-the rest of the schema expects.
+the rest of the schema expects. `account_blocks.data` always has the exact
+bytes.
+
+The PTLC inputs `pointLock`, `reclaimPointLock` and `signature` are an
+exception: `tryDecodeTxData` stores them hex-encoded, because public keys and
+signatures are never readable text.
 
 ## Where decoded data goes
 
@@ -68,8 +76,8 @@ the rest of the schema expects.
 For Pillar contract methods that take a `name` input (`Register`,
 `RegisterLegacy`, `UpdatePillar`, `Revoke`, `Delegate`), the
 processAccountBlocks pre-pass injects a synthetic `pillarOwner` key
-into `txData.Inputs` by looking up the cached `pillarNameToOwner` map.
-This avoids re-doing the map lookup in the handler.
+into `txData.Inputs`, using `resolvePillarOwner` (`pillar_updates` as of that
+height, then the cached pillar map).
 
 ## SDK accelerator types issue
 

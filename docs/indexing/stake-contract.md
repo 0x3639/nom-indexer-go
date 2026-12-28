@@ -24,7 +24,9 @@ Handler: `indexStakeContract` in `embedded.go`.
     - `duration_in_sec` is parsed from the decoded `durationInSec` input
       (defaults to 0 on parse error).
     - `znn_amount` is the paired send block's `Amount`.
-    - `expiration_timestamp = momentum_timestamp + duration_in_sec`.
+    - `start_timestamp` is the timestamp of the momentum the contract block
+      acknowledged (`contractTime`), because that is the time the contract
+      sees. `expiration_timestamp = start_timestamp + duration_in_sec`.
     - `cancel_id` is computed via `getStakeCancelID(stakeID)` — ABI-encode
       `Cancel(id)` against the Stake contract and read back the first
       parameter.

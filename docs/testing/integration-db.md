@@ -21,7 +21,7 @@ Set the env var and run:
 
 ```bash
 TEST_DATABASE_URL='postgres://postgres:<your-password>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./internal/repository/...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 ## Standalone disposable instance
@@ -36,7 +36,7 @@ docker run --rm -d \
   postgres:16-alpine
 
 TEST_DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' \
-  GOWORK=off go test -tags integration ./internal/repository/...
+  GOWORK=off go test -p 1 -tags integration ./...
 
 docker stop nom-indexer-test-db
 ```
@@ -95,6 +95,9 @@ that means they can't safely run in parallel inside the same process.
 `go test` doesn't enable parallelism by default for in-package tests,
 so this works without explicit synchronization. Don't add
 `t.Parallel()` to integration tests.
+
+Different packages do run at the same time by default, and they would truncate
+each other's rows. Pass `-p 1` when a run covers more than one package.
 
 If you genuinely need parallel integration testing, the right move is
 multiple separate DBs (e.g., `nom_indexer_test_1`, `_2`, …) and an

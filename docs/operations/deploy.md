@@ -38,10 +38,10 @@ docker compose up -d postgres indexer
 # Or the full stack including the read-only HTTP API and MCP containers:
 docker compose up -d
 
-# Or include a bundled local znnd node + snapshot bootstrap:
+# Or include a bundled local znnd node + snapshot bootstrap. First set
+# NODE_URL_WS=ws://znnd:35998 in .env, so the indexer talks to the bundled
+# node instead of the public test node — see znnd-bootstrap.md.
 docker compose --profile local-node up -d --build
-# (also set NODE_URL_WS=ws://znnd:35998 in .env so the indexer talks to
-#  the bundled node instead of the public test node — see znnd-bootstrap.md)
 ```
 
 The compose file:
@@ -73,7 +73,7 @@ settings (`MCP_JWT_SECRET`, `MCP_PORT`, `MCP_METRICS_PORT`,
 
 The indexer `Dockerfile` is multi-stage:
 
-- **Stage 1** — `golang:1.25-alpine` with CGO toolchain (`gcc musl-dev`)
+- **Stage 1** — `golang:1.26-alpine` with CGO toolchain (`gcc musl-dev`)
   for secp256k1. `go mod tidy && go build -o /app/indexer ./cmd/indexer`.
 - **Stage 2** — `alpine:3.19` runtime with `ca-certificates` + `tzdata`.
   Runs as non-root user `indexer:1000`.
@@ -100,6 +100,11 @@ docker compose up -d --build
    container — Postgres stays up if only the indexer changed.
 4. Watch logs: `docker logs nom-indexer -f`. Migrations run on startup;
    look for `migrations completed` with the expected version.
+5. Check whether the old rows need repair. An upgrade fixes the code, not
+   everything earlier releases wrote. When you cross migration 017, a
+   [reindex](backfill.md#reindexing) is recommended;
+   [known issues](../reference/known-issues.md#databases-written-before-migration-017)
+   lists what stays wrong without it.
 
 ## Production considerations
 

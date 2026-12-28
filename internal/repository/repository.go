@@ -17,6 +17,7 @@ type Repositories struct {
 	Sentinel     *SentinelRepository
 	Stake        *StakeRepository
 	Htlc         *HtlcRepository
+	Ptlc         *PtlcRepository
 	Swap         *SwapRepository
 	Fusion       *FusionRepository
 	Project      *ProjectRepository
@@ -44,6 +45,7 @@ func NewRepositories(pool *pgxpool.Pool) *Repositories {
 		Sentinel:     NewSentinelRepository(pool),
 		Stake:        NewStakeRepository(pool),
 		Htlc:         NewHtlcRepository(pool),
+		Ptlc:         NewPtlcRepository(pool),
 		Swap:         NewSwapRepository(pool),
 		Fusion:       NewFusionRepository(pool),
 		Project:      NewProjectRepository(pool),

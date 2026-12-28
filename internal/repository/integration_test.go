@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
@@ -91,7 +92,7 @@ func newTestDB(t *testing.T) *pgxpool.Pool {
 	ctx := context.Background()
 	_, err := testPool.Exec(ctx, `
 		TRUNCATE momentums, accounts, balances, account_blocks, tokens,
-		pillars, pillar_updates, sentinels, stakes, htlcs, swap_retrievals, swap_assets,
+		pillars, pillar_updates, sentinels, stakes, htlcs, ptlcs, momentum_undo, swap_retrievals, swap_assets,
 		projects, project_phases,
 		votes, fusions, cumulative_rewards, reward_transactions,
 		wrap_token_requests, unwrap_token_requests,
@@ -301,6 +302,39 @@ func TestIntegration_Pillar_UpsertAndRevoke(t *testing.T) {
 	if got.ProducedMomentumCount != 3 {
 		t.Errorf("produced count wiped on revoke: %d", got.ProducedMomentumCount)
 	}
+
+	// A list of active pillars fetched just before the revoke must not undo it,
+	// but one that still has the pillar much later proves it was never revoked.
+	now := time.Now().Unix()
+	for _, c := range []struct {
+		revokedAt   int64
+		wantRevoked bool
+	}{{now, true}, {now - 3600, false}} {
+		if err := repo.SetAsRevoked(ctx, "z1qowner", "alphanet-1", c.revokedAt); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		if err := repo.Upsert(ctx, p); err != nil {
+			t.Fatalf("upsert after revoke: %v", err)
+		}
+		got, _ = repo.GetByName(ctx, "alphanet-1")
+		if got.IsRevoked != c.wantRevoked || (c.wantRevoked && got.RevokeTimestamp != c.revokedAt) {
+			t.Errorf("revoked %ds ago: is_revoked = %v (at %d), want %v", now-c.revokedAt, got.IsRevoked, got.RevokeTimestamp, c.wantRevoked)
+		}
+	}
+
+	// The owner registers another pillar: the row now describes that one, and
+	// replaying the first pillar's revocation must not touch it.
+	second := *p
+	second.Name = "alphanet-2"
+	if err := repo.Upsert(ctx, &second); err != nil {
+		t.Fatalf("upsert second pillar: %v", err)
+	}
+	if err := repo.SetAsRevoked(ctx, "z1qowner", "alphanet-1", 1700000999); err != nil {
+		t.Fatalf("replay revoke: %v", err)
+	}
+	if got, err = repo.GetByName(ctx, "alphanet-2"); err != nil || got.IsRevoked {
+		t.Errorf("second pillar = %+v, %v; want active", got, err)
+	}
 }
 
 func TestIntegration_Vote_UpsertDedupesPerVoterAndVotingID(t *testing.T) {
@@ -491,5 +525,45 @@ func TestIntegration_PgxBatch_RollbackOnFailure(t *testing.T) {
 
 	if _, err := repo.GetByHeight(ctx, 2); !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("expected ErrNoRows for height=2 after rollback, got %v", err)
+	}
+}
+
+// The node's list of active sentinels can be older than an indexed revocation.
+func TestIntegration_SentinelUpsertRespectsAcceptedRevocation(t *testing.T) {
+	pool := newTestDB(t)
+	ctx := context.Background()
+	repo := NewSentinelRepository(pool)
+
+	for owner, revokeResult := range map[string]string{
+		"z1qaccepted": "0000000000000001",
+		"z1qrejected": "0000000000000002",
+	} {
+		if err := repo.Upsert(ctx, &models.Sentinel{Owner: owner, RevokeCooldown: "0", Active: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SetInactive(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO account_blocks (hash, momentum_hash, momentum_timestamp, momentum_height, block_type,
+				height, address, to_address, amount, token_standard, data, method, input, paired_account_block, descendant_of)
+			VALUES ($1 || '-call', '', 0, 1, 2, 1, $1, $2, 0, '', '', 'Revoke', '{}', $1 || '-result', ''),
+				($1 || '-result', '', 0, 1, 5, 1, $2, '', 0, '', $3, '', '{}', $1 || '-call', '')`,
+			owner, models.SentinelAddress, revokeResult); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.Upsert(ctx, &models.Sentinel{Owner: owner, RevokeCooldown: "0", Active: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for owner, want := range map[string]bool{"z1qaccepted": false, "z1qrejected": true} {
+		got, err := repo.GetByOwner(ctx, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Active != want {
+			t.Errorf("%s: active = %v after a refresh, want %v", owner, got.Active, want)
+		}
 	}
 }

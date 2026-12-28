@@ -1,0 +1,25 @@
+# Builds go-zenon-v1 (the clean-room rewrite of znnd) from source.
+#
+# Tracks the dev branch until dev is merged to main; then change the default
+# here and in docker-compose.yml. Pin a tag or commit for production.
+FROM golang:1.26-bookworm AS builder
+
+ARG ZNND_V1_GIT_REF=dev
+WORKDIR /src
+RUN git clone https://github.com/zenon-network/go-zenon-v1.git . \
+ && git checkout "${ZNND_V1_GIT_REF}"
+
+# Unlike go-zenon, v1 needs no C toolchain.
+RUN CGO_ENABLED=0 go build -trimpath -o /out/znnd ./cmd/znnd
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /root
+COPY --from=builder /out/znnd /usr/local/bin/znnd
+
+# 35995/tcp+udp: p2p; 35997: HTTP-RPC; 35998: WebSocket
+EXPOSE 35995/tcp 35995/udp 35997/tcp 35998/tcp
+
+CMD ["znnd", "--data", "/root/.znn", "--config", "/etc/znnd/config.json"]

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -68,4 +69,20 @@ func (r *PillarUpdateRepository) GetInfoAtHeightByProducer(ctx context.Context, 
 		return "", "", err
 	}
 	return ownerAddress, name, nil
+}
+
+// GetOwnerByNameAtHeight returns the owner of the pillar that carried name at
+// the given height, or "" if no registration or update of it was indexed
+// (genesis pillars that never changed have none).
+func (r *PillarUpdateRepository) GetOwnerByNameAtHeight(ctx context.Context, name string, height int64) (string, error) {
+	var owner string
+	err := r.pool.QueryRow(ctx, `
+		SELECT owner_address FROM pillar_updates
+		WHERE name = $1 AND momentum_height <= $2
+		ORDER BY id DESC LIMIT 1`,
+		name, height).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return owner, err
 }

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 
 	"github.com/0x3639/znn-sdk-go/abi"
@@ -54,6 +55,10 @@ func (i *Indexer) tryDecodeTxData(block *rpcapi.AccountBlock) *models.TxData {
 		contractAbi = embedded.Bridge
 	case models.HtlcAddress:
 		contractAbi = embedded.Htlc
+	case models.PtlcAddress:
+		contractAbi = ptlcABI
+	case models.SporkAddress:
+		contractAbi = embedded.Spork
 	default:
 		return nil
 	}
@@ -63,11 +68,23 @@ func (i *Indexer) tryDecodeTxData(block *rpcapi.AccountBlock) *models.TxData {
 	}
 
 	txData = i.tryDecodeFromAbi(block.Data, contractAbi)
+	if txData == nil && toAddress == models.PlasmaAddress {
+		txData = i.tryDecodeFromAbi(block.Data, dynamicPlasmaABI)
+	}
 	if txData == nil || txData.Method == "" {
 		i.logger.Debug("unable to decode transaction data",
 			zap.String("hash", block.Hash.String()),
 			zap.String("toAddress", toAddress))
 		return nil
+	}
+
+	if toAddress == models.PtlcAddress {
+		// formatArg returns ABI bytes as they are, which JSON cannot hold.
+		for _, name := range []string{"pointLock", "reclaimPointLock", "signature"} {
+			if raw, ok := txData.Inputs[name]; ok {
+				txData.Inputs[name] = hex.EncodeToString([]byte(raw))
+			}
+		}
 	}
 
 	i.logger.Debug("decoded transaction",

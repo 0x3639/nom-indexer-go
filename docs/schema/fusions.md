@@ -21,7 +21,7 @@ including the ABI-derived `cancel_id`.
 | `momentum_timestamp` | `BIGINT` | NO | — | Unix seconds. |
 | `momentum_height` | `BIGINT` | NO | — | Joins to [`momentums.height`](momentums.md). |
 | `qsr_amount` | `BIGINT` | NO | — | int64 cap applies. {% include "schema/fragments/int64-cap-caveat.md" %} |
-| `expiration_height` | `BIGINT` | NO | — | Approximate height at which the fusion can be cancelled; `momentum_height + FusionExpirationBlocks` (≈ 1 hour @ 10s blocks). |
+| `expiration_height` | `BIGINT` | NO | — | First height at which the fusion can be cancelled: the momentum the contract block acknowledged + `FusionExpirationBlocks` (3600 momentums, about 10 hours). Normally `momentum_height + 3599`. |
 | `is_active` | `BOOLEAN` | NO | — | False after `CancelFuse`. |
 | `cancel_id` | `TEXT` | NO | — | ABI-encoded `CancelFuse(id)` parameter. |
 
@@ -53,11 +53,12 @@ including the ABI-derived `cancel_id`.
 
 ## Gotchas
 
-- `expiration_height` is **approximate** — it's the current momentum height
-  plus a fixed block-time constant (`FusionExpirationBlocks ≈ 360` blocks
-  for a 1-hour window at 10s/block). The chain's actual expiry is enforced
-  on the contract side; this column is a UI hint, not an authoritative
-  expiry time.
+- `expiration_height` matches the contract's own value. It counts from the
+  momentum the contract block **acknowledged**, which is normally the one
+  before the momentum that includes it, not from `momentum_height`. Before
+  migration 018 the column held `momentum_height + 360`.
+- Fusions made in the genesis block have no `Fuse` block, so they are not in
+  this table.
 - `beneficiary` defaults to the sender if no `address` input is supplied in
   the Fuse call.
 - Same `cancel_id` correctness note as stakes — if `Cancel` doesn't flip

@@ -23,7 +23,7 @@ func (r *AccountRepository) Upsert(ctx context.Context, a *models.Account) error
 		INSERT INTO accounts (address, block_count, public_key)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (address) DO UPDATE SET
-			block_count = $2,
+			block_count = GREATEST(accounts.block_count, $2),
 			public_key = COALESCE(NULLIF($3, ''), accounts.public_key)`,
 		a.Address, a.BlockCount, a.PublicKey)
 	return err
@@ -35,7 +35,7 @@ func (r *AccountRepository) UpsertBatch(batch *pgx.Batch, a *models.Account) {
 		INSERT INTO accounts (address, block_count, public_key)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (address) DO UPDATE SET
-			block_count = $2,
+			block_count = GREATEST(accounts.block_count, $2),
 			public_key = COALESCE(NULLIF($3, ''), accounts.public_key)`,
 		a.Address, a.BlockCount, a.PublicKey)
 }

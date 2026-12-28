@@ -24,10 +24,10 @@ Handler: `indexPlasmaContract` in `embedded.go`.
     - `beneficiary` is the `address` input if present, else the paired
       send block's sender.
     - `qsr_amount` is the paired send block's `Amount`.
-    - `expiration_height = momentum_height + FusionExpirationBlocks`
-      (constant from
-      [`internal/models/constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go),
-      approximately 360 blocks for a 1-hour window).
+    - `expiration_height` = height of the momentum the contract block
+      acknowledged + `FusionExpirationBlocks` (3600, about 10 hours; from
+      [`internal/models/constants.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/models/constants.go)).
+      This is the value the contract stores.
     - `cancel_id` from `getFusionCancelID(id)` — ABI roundtrip on the
       Plasma contract's `CancelFuse(id)` signature.
 - **CancelFuse**
@@ -41,9 +41,8 @@ Handler: `indexPlasmaContract` in `embedded.go`.
 `embedded.Plasma.EncodeFunction("CancelFuse", …)` instead of the Stake
 ABI.
 
-`expiration_height` is **approximate**, computed from a fixed
-seconds-per-block constant. The contract's actual expiry enforcement is
-authoritative; this column is a UI hint.
+`SetVariables`, added by go-zenon-v1's Dynamic Plasma spork, is decoded into
+[`account_blocks`](../schema/account_blocks.md) but has no handler.
 
 ## Tests
 

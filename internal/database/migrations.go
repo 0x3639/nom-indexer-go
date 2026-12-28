@@ -30,8 +30,12 @@ func RunMigrations(pool *pgxpool.Pool, migrationsPath string, logger *zap.Logger
 		driver,
 	)
 	if err != nil {
+		_ = driver.Close()
 		return fmt.Errorf("failed to create migrate instance: %w", err)
 	}
+	// Returns the driver's connection to the pool. Without this pool.Close
+	// waits for it forever and the process never exits.
+	defer func() { _, _ = m.Close() }()
 
 	if upErr := m.Up(); upErr != nil && !errors.Is(upErr, migrate.ErrNoChange) {
 		return fmt.Errorf("failed to run migrations: %w", upErr)

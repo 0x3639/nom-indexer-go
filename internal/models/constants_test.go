@@ -18,6 +18,7 @@ func TestIsEmbeddedContract(t *testing.T) {
 		{"LiquidityAddress", LiquidityAddress, true},
 		{"BridgeAddress", BridgeAddress, true},
 		{"HtlcAddress", HtlcAddress, true},
+		{"PtlcAddress", PtlcAddress, true},
 		{"SporkAddress", SporkAddress, true},
 		{"EmptyAddress", EmptyAddress, false},
 		{"random address", "z1qqjnwjjpnue8xmmpanz6csze6tcmtzzdtfsww7", false},
@@ -37,9 +38,9 @@ func TestIsEmbeddedContract(t *testing.T) {
 func TestEmbeddedContractAddresses(t *testing.T) {
 	addresses := EmbeddedContractAddresses()
 
-	// Should return 11 addresses
-	if len(addresses) != 11 {
-		t.Errorf("EmbeddedContractAddresses() returned %d addresses, want 11", len(addresses))
+	// 11 go-zenon contracts plus go-zenon-v1's PTLC.
+	if len(addresses) != 12 {
+		t.Errorf("EmbeddedContractAddresses() returned %d addresses, want 12", len(addresses))
 	}
 
 	// Verify all expected addresses are present
@@ -54,6 +55,7 @@ func TestEmbeddedContractAddresses(t *testing.T) {
 		LiquidityAddress:   false,
 		BridgeAddress:      false,
 		HtlcAddress:        false,
+		PtlcAddress:        false,
 		SporkAddress:       false,
 	}
 
@@ -133,9 +135,9 @@ func TestGenesisMomentumTime(t *testing.T) {
 	}
 }
 
-func TestFusionExpirationTime(t *testing.T) {
-	// Fusion expiration should be 1 hour = 3600 seconds
-	if FusionExpirationTime != 3600 {
-		t.Errorf("FusionExpirationTime = %d, want 3600", FusionExpirationTime)
+func TestFusionExpirationBlocks(t *testing.T) {
+	// Protocol constant, in momentums: MomentumsPerHour (360) * 10.
+	if FusionExpirationBlocks != 3600 {
+		t.Errorf("FusionExpirationBlocks = %d, want 3600", FusionExpirationBlocks)
 	}
 }

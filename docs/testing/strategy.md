@@ -12,7 +12,7 @@ a build tag and a live database.
 | Tier | Build tag | Needs DB? | Where |
 |---|---|---|---|
 | Unit | (none) | No | Co-located `_test.go` files. |
-| Integration | `//go:build integration` | Yes — a fresh Postgres | `internal/repository/integration*_test.go` |
+| Integration | `//go:build integration` | Yes — a fresh Postgres | `internal/repository`, `internal/indexer`, `internal/database`, `scripts/repair-votes` |
 
 Run:
 
@@ -22,7 +22,7 @@ GOWORK=off go test ./...
 
 # Unit + integration:
 TEST_DATABASE_URL='postgres://postgres:<pw>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 The build tag means integration tests are invisible to `go build ./...`
@@ -32,7 +32,7 @@ is passed.
 ## What unit tests cover
 
 - Pure helpers — `safeBigIntToInt64`, `formatArg`, `flowColumn`,
-  `ParseCronInterval`, `withRetry`, `determineRewardType`,
+  `ParseCronInterval`, `withRetry`, `contractCallFailed`,
   `sanitizeJSONForPostgres`.
 - ABI decoding via real SDK ABIs (no DB required) —
   [`internal/indexer/decoder_real_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/decoder_real_test.go).
@@ -47,15 +47,24 @@ is passed.
 - `ON CONFLICT` semantics (idempotency).
 - Singleton invariants (`row_id = 1` check on bridge tables).
 - Cross-table dependencies via the migration-driven schema.
+- The whole path from node to database, against a fake node that serves a
+  scripted chain: reorganizations, backfills and reward chains —
+  [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go).
 
-Each integration test calls `newTestDB(t)` which truncates every table
-before returning the shared pool. Migrations run once per process via
-`TestMain`.
+Every package has its own setup, because Go test helpers are not shared between
+packages:
+
+| Package | Helper | Resets |
+|---|---|---|
+| `internal/repository` | `newTestDB` | Every table. Migrations run once, in `TestMain`. |
+| `internal/indexer` | `newTestPool`, or `newSyncIndexer` with a fake node | The tables the indexer journals, plus `momentum_undo` and `indexer_sync_status`. Migrations run once, in `TestMain`. |
+| `internal/database` | none | Nothing; it tests the migrations themselves. |
+| `scripts/repair-votes` | `newVotesDB` | Only the tables the script uses. It opens its own pool and runs the migrations. |
 
 ## What's *not* tested today
 
-- The live RPC path. The indexer assumes the node responds with valid
-  data; we don't fake or record RPC interactions.
+- A real node. The fake node only covers the RPC methods the scripted chains
+  need.
 - The subscription loop. Connection drops and re-subscription are
   exercised manually against a real node; there's no harness.
 - The cron loops. The pure-logic helpers are tested; the actual ticker

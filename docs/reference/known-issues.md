@@ -43,26 +43,85 @@ sends/receives) remain accurate.
 **Mitigation:** None today. See
 [`schema/balances.md`](../schema/balances.md).
 
-## Reward indexing pre-fix BlockType bug
+## Genesis balances are not recorded
 
-**What:** For most of the indexer's lifetime, the reward-detection
-branch used literal BlockType ints (`4` for "UserReceive", `6` for
-"ContractSend") that didn't match the SDK's enum values. The branch
-never fired; `reward_transactions` for non-liquidity rewards was
-empty.
+**What:** `accounts.genesis_znn_balance` and `genesis_qsr_balance` are always
+`0`. Funds from genesis are also missing from `znn_received` and
+`qsr_received`.
 
-**Why:** The Dart port translated `BlockTypeEnum.userReceive.index`
-incorrectly because the Dart enum positions differ from the Go SDK
-constants.
+**Why:** The indexer reads the amount of the genesis receive blocks, but nodes
+report `0` there. Genesis balances are part of the network configuration, not of
+the blocks.
 
-**Fix:** Replaced with `utils.BlockTypeUserReceive` (3) and
-`utils.BlockTypeContractSend` (4). Historical data is repopulated by
-[`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
+**Affected:** An address that received funds only at genesis and has not been
+active since has no [`balances`](../schema/balances.md) row.
 
-**Affected:** Any DB that ran the indexer before the fix. Detection:
-`SELECT reward_type, COUNT(*) FROM reward_transactions GROUP BY
-reward_type` — should show entries for types 1, 3, 4, 5 (and now 2
-post-classification fix).
+**Mitigation:** Ask the node for the current balance
+(`ledger.getAccountInfoByAddress`).
+
+## Databases written before migration 017
+
+**What:** Earlier releases stored some data wrongly. The current code is
+correct, but upgrading does not repair every existing row.
+
+| Wrong data | Repair |
+|---|---|
+| `fusions.expiration_height` was `momentum_height + 360` | Migration 018, automatic |
+| `votes` without a `project_id` | Automatic, at the next cached-data refresh |
+| Active `pillars` marked revoked by a refused `Revoke` | Automatic, at the next cached-data refresh |
+| Token owner and flags after `UpdateToken` | Automatic, when the token is next used |
+| `swap_assets` empty | Automatic, at the next cached-data refresh |
+| Rewards missing, and refunds recorded as rewards | [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) |
+| Votes the contract refused; votes stored under the producer address | [`scripts/repair-votes`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) |
+| Stakes and fusions marked inactive by a refused cancel | Reindex |
+| Stake times, and `pillars.spawn_timestamp` and `revoke_timestamp`, one momentum late | Reindex |
+| Other rows created by refused calls, such as `pillar_updates` or `delegations` | Reindex |
+| `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
+| Rows from momentums a reorganization replaced | Reindex |
+| PTLCs created before the upgrade | Reindex |
+| Contract calls in momentums that were skipped or incomplete | Reindex; a [backfill](../operations/backfill.md#after-filling-gaps) restores the blocks but not always the state |
+
+**Status:** Fixed. [Reindexing](../operations/backfill.md#reindexing) repairs
+everything in one go and is the recommended path.
+
+## Several pillars under one owner
+
+**What:** One address can own several pillars, but
+[`pillars`](../schema/pillars.md) has `owner_address` as its primary key. The
+pillars share one row, which shows whichever was written last.
+[`votes`](../schema/votes.md) likewise keeps one vote per owner and proposal.
+
+**Why:** Inherited from the original schema. Fixing it changes a primary key
+that API consumers rely on.
+
+**Mitigation:** None today. [`pillar_updates`](../schema/pillar_updates.md)
+does have every pillar's registrations and updates.
+
+## A pillar or sentinel from an abandoned branch can remain
+
+**What:** [`pillars`](../schema/pillars.md) or
+[`sentinels`](../schema/sentinels.md) can keep a row for a registration that a
+chain reorganization undid.
+
+**Why:** The cached-data refresh stores what the node lists, every five minutes
+and outside the undo log. If it runs after the node accepts a registration but
+before the indexer has indexed it, a rollback does not remove the row. The
+registration must also not be included again on the new branch, so this is
+very unlikely.
+
+**Mitigation:** Compare with the node (`embedded.pillar.getAll`,
+`embedded.sentinel.getAllActive`) and delete the row, or reindex.
+
+## Genesis fusions and delegations are missing
+
+**What:** Fusions and delegations that are part of the genesis configuration
+are not in [`fusions`](../schema/fusions.md) or
+[`delegations`](../schema/delegations.md).
+
+**Why:** They have no account block to index.
+
+**Affected:** Active-fusion totals on networks whose genesis includes fusions
+are lower than the plasma contract's own total.
 
 ## Historical SDK accelerator-types JSON panic
 

@@ -117,6 +117,7 @@ nav:
       - stakes: schema/stakes.md
       - fusions: schema/fusions.md
       - htlcs: schema/htlcs.md
+      - ptlcs: schema/ptlcs.md
     - Accelerator-Z:
       - projects: schema/projects.md
       - project_phases: schema/project_phases.md
@@ -142,6 +143,8 @@ nav:
       - token_stat_histories: schema/token_stat_histories.md
       - pillar_stat_histories: schema/pillar_stat_histories.md
       - bridge_stat_histories: schema/bridge_stat_histories.md
+    - Internal:
+      - momentum_undo: schema/momentum_undo.md
   - Indexing:
     - Overview: indexing/index.md
     - Pillar contract: indexing/pillar-contract.md

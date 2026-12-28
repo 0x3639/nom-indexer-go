@@ -39,7 +39,11 @@ calls `GetAccountInfoByAddress` for every address touched by the current
 momentum (limited to momentums with fewer than
 `genesisBalanceUpdateThreshold` transactions — 1000 — for performance).
 Each balance returned is upserted with `last_updated_timestamp` set to the
-momentum's timestamp.
+momentum's timestamp, unless the stored one is later.
+
+After a [chain reorganization](../architecture/sync-and-recovery.md#chain-reorganizations)
+the balances of every address in the abandoned momentums are read from the node
+again. Those the node no longer reports are set to 0.
 
 ## Read patterns
 
@@ -57,9 +61,9 @@ momentum's timestamp.
   updates entirely (see `genesisBalanceUpdateThreshold` in `processor.go`).
   Check `last_updated_timestamp` to see when the row was last refreshed.
 - **Genesis is intentionally skipped.** The genesis momentum had > 1000
-  txs, so this table doesn't carry genesis balances. Use
-  [`accounts.genesis_znn_balance`](accounts.md) / `genesis_qsr_balance` for
-  that.
+  txs, so this table doesn't carry genesis balances. `accounts` does not have
+  them either, see
+  [known issues](../reference/known-issues.md#genesis-balances-are-not-recorded).
 - The indexer does not explicitly delete or filter zero-balance rows.
   Holder-count queries always use `balance > 0`, so a retained zero row
   does not count as a holder.

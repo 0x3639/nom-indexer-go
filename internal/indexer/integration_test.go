@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -63,16 +64,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newTestPool returns the shared pool, truncating only the tables the
-// watchdog touches (momentums + indexer_sync_status) so each test runs
-// against a clean slate.
+// newTestPool returns the shared pool with every indexer-written table
+// truncated, so each test runs against a clean slate.
 func newTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	if testPool == nil {
 		t.Skip("TEST_DATABASE_URL not set; skipping watchdog integration tests")
 	}
 	ctx := context.Background()
-	_, err := testPool.Exec(ctx, `TRUNCATE indexer_sync_status, momentums`)
+	_, err := testPool.Exec(ctx, `TRUNCATE indexer_sync_status, momentum_undo, `+strings.Join(journaledTables, ", ")+` RESTART IDENTITY`)
 	if err != nil {
 		t.Fatalf("truncate: %v", err)
 	}

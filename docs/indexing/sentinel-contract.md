@@ -12,14 +12,18 @@ title: Sentinel contract
 
 | Method | Inputs | Triggers |
 |---|---|---|
+| `Register` | (none) | Insert the paired sender into `sentinels`. |
 | `Revoke` | (none) | Set `sentinels.active = false` for the paired sender. |
 
-New sentinel registrations are picked up by the cached-data sync
-(`SentinelApi.GetAllActive`) on its 5-minute cadence, not by a per-block
-handler. Only revocations have an explicit event handler.
+The cached-data sync (`SentinelApi.GetAllActive`) refreshes
+`is_revocable` and `revoke_cooldown` every 5 minutes.
 
 ## Per-method write effects
 
+- **Register**
+    - `sentinels`: `InsertRegisteredBatch(owner, ts)`, where `ts` is the
+      timestamp of the momentum the contract block acknowledged. Does nothing
+      if the row already exists.
 - **Revoke**
     - `sentinels`: `SetInactiveBatch(owner)` flips `active` to false.
 
@@ -29,8 +33,7 @@ None.
 
 ## Tests
 
-No dedicated unit tests. Sentinel registration is exercised via the
-cached-data sync path; revocations are integration-level.
+- [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go) — `TestIntegration_ContractStateMatchesNode` covers registration.
 
 ## Notes
 

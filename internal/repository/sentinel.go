@@ -17,16 +17,38 @@ func NewSentinelRepository(pool *pgxpool.Pool) *SentinelRepository {
 	return &SentinelRepository{pool: pool}
 }
 
-// Upsert inserts or updates a sentinel
+// Upsert inserts or updates a sentinel from the node's list of active sentinels.
+//
+// The list may have been fetched just before a revocation was indexed. A revoked
+// sentinel cannot be registered again, so one whose Revoke call was accepted
+// stays inactive whatever the list says.
 func (r *SentinelRepository) Upsert(ctx context.Context, s *models.Sentinel) error {
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO sentinels (owner, registration_timestamp, is_revocable, revoke_cooldown, active)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (owner) DO UPDATE SET
 			is_revocable = EXCLUDED.is_revocable,
-			revoke_cooldown = EXCLUDED.revoke_cooldown`,
-		s.Owner, s.RegistrationTimestamp, s.IsRevocable, s.RevokeCooldown, s.Active)
+			revoke_cooldown = EXCLUDED.revoke_cooldown,
+			active = EXCLUDED.active AND NOT EXISTS (
+				SELECT 1 FROM account_blocks call
+				JOIN account_blocks result ON result.hash = call.paired_account_block
+				WHERE call.address = EXCLUDED.owner AND call.to_address = $6
+					AND call.method = 'Revoke' AND result.data = '0000000000000001'
+			)`,
+		s.Owner, s.RegistrationTimestamp, s.IsRevocable, s.RevokeCooldown, s.Active,
+		models.SentinelAddress)
 	return err
+}
+
+// InsertRegisteredBatch records a sentinel registration. Without it a sentinel
+// revoked before the next refresh from the node, which only lists active ones,
+// would never be stored.
+func (r *SentinelRepository) InsertRegisteredBatch(batch *pgx.Batch, owner string, registrationTimestamp int64) {
+	batch.Queue(`
+		INSERT INTO sentinels (owner, registration_timestamp, is_revocable, revoke_cooldown, active)
+		VALUES ($1, $2, false, '0', true)
+		ON CONFLICT (owner) DO NOTHING`,
+		owner, registrationTimestamp)
 }
 
 // SetInactive marks a sentinel as inactive

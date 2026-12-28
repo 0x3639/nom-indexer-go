@@ -1,6 +1,6 @@
 # nom-indexer-go
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat&logo=docker&logoColor=white)](https://www.docker.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -8,7 +8,7 @@
 
 A high-performance blockchain indexer for the [Zenon Network](https://zenon.network), written in Go. Ports the original [Dart nom-indexer](https://github.com/zenon-tools/nom-indexer) to a typed, batched, transactional Postgres pipeline.
 
-The service subscribes to a Zenon node over WebSocket, decodes embedded-contract activity, and writes a normalized 30-table schema. Read-only HTTP API (`cmd/api`, see [`docs/api/`](docs/api/index.md)) and MCP (`cmd/mcp`, see [`docs/mcp/`](docs/mcp/index.md)) services sit in front of those tables and share the same DTO + repository layer.
+The service subscribes to a Zenon node over WebSocket, decodes embedded-contract activity, and writes a normalized 37-table schema. Read-only HTTP API (`cmd/api`, see [`docs/api/`](docs/api/index.md)) and MCP (`cmd/mcp`, see [`docs/mcp/`](docs/mcp/index.md)) services sit in front of those tables and share the same DTO + repository layer.
 
 ## Documentation
 
@@ -60,7 +60,7 @@ For full deploy/operate guidance see [`docs/operations/deploy.md`](docs/operatio
 
 ## What's indexed
 
-A normalized Postgres schema across 30 tables: momentums, account_blocks, balances, accounts (with genesis + flow metrics), tokens, token_mints, token_burns, pillars, pillar_updates, sentinels, stakes, delegations (history), fusions, projects, project_phases, votes, cumulative_rewards, reward_transactions, wrap/unwrap requests, bridge configuration (networks, network tokens, admin, guardians, orchestrator info, security info), and four daily snapshot tables. See [`docs/schema/`](docs/schema/index.md) for the full reference.
+A normalized Postgres schema across 37 tables: momentums, account_blocks, balances, accounts (with genesis + flow metrics), tokens, token_mints, token_burns, pillars, pillar_updates, sentinels, stakes, delegations (history), fusions, projects, project_phases, votes, cumulative_rewards, reward_transactions, wrap/unwrap requests, bridge configuration (networks, network tokens, admin, guardians, orchestrator info, security info), and four daily snapshot tables. See [`docs/schema/`](docs/schema/index.md) for the full reference.
 
 ## Architecture at a glance
 
@@ -85,7 +85,7 @@ GOWORK=off go test ./...
 
 # Integration tests (require a running test Postgres).
 TEST_DATABASE_URL='postgres://postgres:<pw>@localhost:5432/nom_indexer_test?sslmode=disable' \
-  GOWORK=off go test -tags integration ./...
+  GOWORK=off go test -p 1 -tags integration ./...
 ```
 
 Recipes for adding contract handlers, tables, or cron jobs are in [`docs/development/`](docs/development/setup.md).

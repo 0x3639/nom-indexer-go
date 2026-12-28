@@ -42,13 +42,62 @@ func (r *MomentumRepository) Insert(ctx context.Context, m *models.Momentum) err
 	return err
 }
 
-// InsertBatch inserts multiple momentums using a batch
+// InsertBatch queues the momentum insert for a height that is not indexed yet.
+// There is deliberately no ON CONFLICT clause: a duplicate height must fail the
+// transaction, because the counters queued alongside it (tx counts, flow
+// totals, cumulative rewards, burns) are increments and would be applied twice.
 func (r *MomentumRepository) InsertBatch(ctx context.Context, batch *pgx.Batch, m *models.Momentum) {
 	batch.Queue(`
 		INSERT INTO momentums (height, hash, timestamp, tx_count, producer, producer_owner, producer_name)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (height) DO NOTHING`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		m.Height, m.Hash, m.Timestamp, m.TxCount, m.Producer, m.ProducerOwner, m.ProducerName)
+}
+
+// RollbackTo restores the database to the state it had right after height was
+// indexed, using the undo log, and returns the number of momentums removed. It
+// fails without changing anything if the log does not cover every momentum
+// above height. The statements in then run in the same transaction.
+func (r *MomentumRepository) RollbackTo(ctx context.Context, height uint64, then *pgx.Batch) (int64, error) {
+	var removed int64
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT rollback_momentums($1)`, int64(height)).Scan(&removed); err != nil {
+			return err
+		}
+		return tx.SendBatch(ctx, then).Close()
+	})
+	return removed, err
+}
+
+// incompleteHeights selects every height up to the stored tip whose momentum, or
+// some of whose account blocks, are not stored.
+const incompleteHeights = `
+	SELECT e.height
+	FROM generate_series(1::bigint, (SELECT MAX(height) FROM momentums)) AS e(height)
+	LEFT JOIN momentums m ON m.height = e.height
+	LEFT JOIN (
+		SELECT momentum_height, COUNT(*) AS stored
+		FROM account_blocks GROUP BY momentum_height
+	) ab ON ab.momentum_height = m.height
+	WHERE m.height IS NULL OR m.tx_count > COALESCE(ab.stored, 0)`
+
+// IncompleteHeights returns the heights a backfill has to repair, in order.
+func (r *MomentumRepository) IncompleteHeights(ctx context.Context) ([]uint64, error) {
+	rows, err := r.pool.Query(ctx, incompleteHeights+` ORDER BY e.height`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uint64])
+}
+
+// NodeStateAbove returns the addresses whose balances, and the tokens whose
+// state, the momentums above height copied from the node.
+func (r *MomentumRepository) NodeStateAbove(ctx context.Context, height uint64) (addresses, tokens []string, err error) {
+	err = r.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(array_agg(DISTINCT row_data->>'address') FILTER (WHERE table_name = 'balances'), '{}'),
+			COALESCE(array_agg(DISTINCT row_data->>'token_standard') FILTER (WHERE table_name = 'tokens'), '{}')
+		FROM momentum_undo WHERE height > $1`, int64(height)).Scan(&addresses, &tokens)
+	return addresses, tokens, err
 }
 
 // GetByHeight retrieves a momentum by height

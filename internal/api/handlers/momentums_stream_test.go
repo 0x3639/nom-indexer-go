@@ -22,8 +22,9 @@ import (
 
 // fakeStreamRepo satisfies streamMomentumsRepo for replay tests.
 type fakeStreamRepo struct {
-	latest *models.Momentum
-	byH    map[uint64]*models.Momentum
+	latest  *models.Momentum
+	byH     map[uint64]*models.Momentum
+	onRange func() // called by ListByHeightRange
 }
 
 func (f *fakeStreamRepo) GetLatest(_ context.Context) (*models.Momentum, error) {
@@ -34,6 +35,9 @@ func (f *fakeStreamRepo) GetLatest(_ context.Context) (*models.Momentum, error) 
 }
 
 func (f *fakeStreamRepo) ListByHeightRange(_ context.Context, from, to uint64, limit int) ([]*models.Momentum, error) {
+	if f.onRange != nil {
+		f.onRange()
+	}
 	var out []*models.Momentum
 	for h := from; h <= to; h++ {
 		if m, ok := f.byH[h]; ok {
@@ -175,7 +179,7 @@ func TestStream_ReplayFromHeight(t *testing.T) {
 			10: {Height: 10, Hash: "h10"},
 		},
 	}
-	wsURL, signer, _, cleanup := newStreamHarness(t, repo)
+	wsURL, signer, hub, cleanup := newStreamHarness(t, repo)
 	defer cleanup()
 
 	tok, _ := signer.Issue("replay", time.Hour, []string{"read"})
@@ -188,17 +192,68 @@ func TestStream_ReplayFromHeight(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	// Expect 3 frames in order: 8, 9, 10.
-	for _, wantH := range []uint64{8, 9, 10} {
-		_, body, err := conn.Read(ctx)
+	expect := func(hashes ...string) {
+		t.Helper()
+		for _, want := range hashes {
+			_, body, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatalf("read %s: %v", want, err)
+			}
+			var m dto.Momentum
+			_ = json.Unmarshal(body, &m)
+			if m.Hash != want {
+				t.Errorf("got %q at height %d, want %q", m.Hash, m.Height, want)
+			}
+		}
+	}
+	expect("h8", "h9", "h10")
+
+	// Events that overlap the replay are dropped, then the stream goes live.
+	for _, m := range []*dto.Momentum{{Height: 7, Hash: "h7"}, {Height: 9, Hash: "h9"}, {Height: 10, Hash: "h10"}, {Height: 11, Hash: "h11"}} {
+		hubDispatch(hub, m)
+	}
+	expect("h11")
+
+	// A reorganization back to height 6 replaces everything after it, including
+	// heights already sent and heights below from_height.
+	for _, m := range []*dto.Momentum{{Height: 7, Hash: "h7b"}, {Height: 8, Hash: "h8b"}, {Height: 11, Hash: "h11b"}, {Height: 12, Hash: "h12b"}} {
+		hubDispatch(hub, m)
+	}
+	expect("h7b", "h8b", "h11b", "h12b")
+}
+
+// Otherwise a replacement that is stored and announced in between looks like
+// something the client already has, and is dropped.
+func TestStreams_ReadBelowFromHeightBeforeSubscribing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dial := func(url string, signer *auth.Signer) {
+		t.Helper()
+		tok, _ := signer.Issue("order", time.Hour, []string{"read"})
+		conn, _, err := websocket.Dial(ctx, url+"?token="+tok+"&from_height=8", nil)
 		if err != nil {
-			t.Fatalf("read height %d: %v", wantH, err)
+			t.Fatalf("ws dial: %v", err)
 		}
-		var m dto.Momentum
-		_ = json.Unmarshal(body, &m)
-		if m.Height != wantH {
-			t.Errorf("got height %d, want %d", m.Height, wantH)
-		}
+		_ = conn.CloseNow()
+	}
+
+	momentums := &fakeStreamRepo{}
+	url, signer, hub, cleanup := newStreamHarness(t, momentums)
+	defer cleanup()
+	first := make(chan int, 10)
+	momentums.onRange = func() { first <- hub.SubscriberCount() }
+	dial(url, signer)
+	if n := <-first; n != 0 {
+		t.Error("momentum stream subscribed first")
+	}
+
+	txMomentums := &fakeTxMomentumRepo{}
+	url, signer, txHub, cleanup := newTxStreamHarness(t, &fakeTxRepo{}, txMomentums)
+	defer cleanup()
+	txMomentums.onRange = func() { first <- txHub.SubscriberCount() }
+	dial(url, signer)
+	if n := <-first; n != 0 {
+		t.Error("transaction stream subscribed first")
 	}
 }
 

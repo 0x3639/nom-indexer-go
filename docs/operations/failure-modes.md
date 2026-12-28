@@ -23,6 +23,32 @@ restarted, or the connection went stale.
 on every connection-established callback. If a subscription is wedged
 without the SDK noticing (rare), restart the indexer container.
 
+The indexer also asks the node for its frontier every 30 seconds, so a silent
+subscription only delays new momentums by that long.
+
+## Chain reorganization
+
+**Symptom:** A WARN line `chain reorganization: rolled back orphaned
+momentums`, and `MAX(momentums.height)` briefly goes down.
+
+**Cause:** The node switched to a stronger branch. This is normal for the last
+few momentums.
+
+**Mitigation:** None needed. The indexer removes the abandoned momentums and
+indexes the new ones.
+
+If instead the sync stops with `node and database share no momentum in heights
+…`, the node is on another network or an unrelated fork. Check `NODE_URL_WS`. If
+it stops with `undo log covers …`, the reorganization is deeper than the undo log
+reaches, and the database has to be
+[reindexed](backfill.md#reindexing).
+
+A repeated `node does not confirm a chain reorganization, waiting` or `chain
+reorganized again, waiting before following it` means that the node's answers
+contradict each other. Nothing is lost, and the indexer tries again with the next
+momentum or after 30 seconds. If it goes on, check whether `NODE_URL_WS` leads to
+several nodes or to a caching proxy, and point it at a single node.
+
 ## Per-momentum batch failure
 
 **Symptom:** Sync stops advancing; logs show
@@ -95,20 +121,20 @@ miss the refresh.
 **Symptom:** `reward_transactions` table is empty or stops growing
 even though the chain is producing rewards.
 
-**Cause:** Two historical variants:
+**Cause:** One of:
 
-1. Pre-fix BlockType literals were wrong (the indexer used 4 / 6
-   instead of `BlockTypeUserReceive` / `BlockTypeContractSend` =
-   3 / 4). Fixed in code; legacy data needs the backfill.
-2. The reward source contract changed and the classifier doesn't
-   recognize it.
+1. The database was written before migration 017. Those releases did not
+   recognize most rewards. Fixed in code; existing data needs the rebuild.
+2. The claims (`CollectReward` calls) are in a height range that was missing
+   when the payouts were indexed. Fill the gap, then rebuild.
+3. A new reward contract exists that `RewardContractAddresses` does not list.
 
 **Detection:** `SELECT MAX(momentum_timestamp), reward_type, COUNT(*)
 FROM reward_transactions GROUP BY reward_type`.
 
-**Mitigation:** For (1), run
+**Mitigation:** For (1) and (2), stop the indexer and run
 [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards).
-For (2), inspect `classifyReward` in
+For (3), extend `RewardContractAddresses` and `classifyReward`; the latter is in
 [`internal/indexer/rewards.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/rewards.go).
 
 ## DB connection pool exhaustion

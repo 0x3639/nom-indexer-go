@@ -30,15 +30,6 @@ type streamTxRepo interface {
 	) ([]*models.AccountBlock, error)
 }
 
-// streamLatestMomentumRepo is the subset of MomentumRepository the
-// transactions handler needs to bound a from_height replay window
-// against the chain tip. Reusing the existing interface from the
-// momentums handler would force a circular re-export; smaller interface
-// here is cleaner.
-type streamLatestMomentumRepo interface {
-	GetLatest(ctx context.Context) (*models.Momentum, error)
-}
-
 // TransactionsStream handles GET /api/v1/transactions/stream as a WebSocket.
 //
 // Auth (same as momentums/stream): Bearer header OR ?token= query
@@ -63,7 +54,7 @@ func TransactionsStream(
 	signer *auth.Signer,
 	hub *stream.Hub[*dto.AccountBlock],
 	txRepo streamTxRepo,
-	momentumRepo streamLatestMomentumRepo,
+	momentumRepo streamMomentumsRepo,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 1. Auth — header preferred, query-param fallback for browsers.
@@ -94,7 +85,17 @@ func TransactionsStream(
 		}
 		addressFilter := r.URL.Query().Get("address")
 
-		// 3. Subscribe BEFORE upgrade so failures surface as plain HTTP.
+		// 3. Load what the client is taken to have. This has to precede the
+		// subscription: a replacement that was already stored when we look
+		// must not have its event waiting in the subscription buffer.
+		cursor := newStreamCursor(uint64(fromMomentumHeight))
+		if err = cursor.loadBelowFloor(r.Context(), momentumRepo); err != nil {
+			httpx.WriteProblem(w, http.StatusInternalServerError,
+				"internal_error", "transactions stream could not read the starting height")
+			return
+		}
+
+		// 4. Subscribe BEFORE upgrade so failures surface as plain HTTP.
 		sub, err := hub.Subscribe(subject)
 		if err != nil {
 			switch {
@@ -114,7 +115,7 @@ func TransactionsStream(
 		}
 		defer sub.Close()
 
-		// 4. Upgrade.
+		// 5. Upgrade.
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 		})
@@ -124,12 +125,9 @@ func TransactionsStream(
 		defer func() { _ = conn.CloseNow() }()
 		ctx := conn.CloseRead(context.Background())
 
-		// 5. Optional replay + filter + live.
-		cursor := txStreamCursor{}
+		// 6. Optional replay + filter + live.
 		if fromMomentumHeight > 0 {
-			var err error
-			cursor, err = replayTransactions(ctx, conn, txRepo, momentumRepo, fromMomentumHeight, addressFilter)
-			if err != nil {
+			if err := replayTransactions(ctx, conn, txRepo, momentumRepo, fromMomentumHeight, addressFilter, cursor); err != nil {
 				_ = conn.Close(websocket.StatusInternalError, "replay failed")
 				return
 			}
@@ -138,57 +136,30 @@ func TransactionsStream(
 	}
 }
 
-// txStreamCursor tracks account-block hashes already sent at the
-// current replay/live watermark. A momentum can contain many
-// account_blocks, so height alone is not a safe duplicate key.
-type txStreamCursor struct {
-	height int64
-	hashes map[string]struct{}
-}
-
-func (c *txStreamCursor) seen(ab *dto.AccountBlock) bool {
-	if c.height > 0 && ab.MomentumHeight < c.height {
-		return true
-	}
-	if ab.MomentumHeight == c.height {
-		_, ok := c.hashes[ab.Hash]
-		return ok
-	}
-	return false
-}
-
-func (c *txStreamCursor) mark(ab *dto.AccountBlock) {
-	if ab.MomentumHeight != c.height {
-		c.height = ab.MomentumHeight
-		c.hashes = make(map[string]struct{})
-	}
-	c.hashes[ab.Hash] = struct{}{}
-}
-
 // replayTransactions issues a single range scan against account_blocks
 // from fromMomentumHeight up to the indexer's tip (capped). Writes
-// each row as a WS frame. Returns a cursor containing the highest
-// momentum_height written and the hashes sent at that height, so the
-// live loop can suppress only true replay duplicates without dropping
-// other account_blocks from the same momentum.
+// each row as a WS frame and records it in cursor, so the live loop can
+// suppress only true replay duplicates without dropping other
+// account_blocks from the same momentum.
 func replayTransactions(
 	ctx context.Context,
 	conn *websocket.Conn,
 	txRepo streamTxRepo,
-	momentumRepo streamLatestMomentumRepo,
+	momentumRepo streamMomentumsRepo,
 	fromMomentumHeight int64,
 	addressFilter string,
-) (txStreamCursor, error) {
+	cursor *streamCursor,
+) error {
 	latest, err := momentumRepo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return txStreamCursor{height: fromMomentumHeight - 1}, nil
+			return nil
 		}
-		return txStreamCursor{}, err
+		return err
 	}
 	end := int64(latest.Height)
 	if fromMomentumHeight > end {
-		return txStreamCursor{height: fromMomentumHeight - 1}, nil
+		return nil
 	}
 	if end-fromMomentumHeight+1 > streamReplayMaxRows {
 		end = fromMomentumHeight + streamReplayMaxRows - 1
@@ -196,30 +167,30 @@ func replayTransactions(
 
 	rows, err := txRepo.ListByMomentumHeightRange(ctx, fromMomentumHeight, end, addressFilter, streamReplayMaxRows)
 	if err != nil {
-		return txStreamCursor{}, err
+		return err
 	}
-	var cursor txStreamCursor
 	for _, ab := range rows {
 		frame := dto.FromAccountBlock(ab)
 		if err := writeTxFrame(ctx, conn, frame); err != nil {
-			return cursor, err
+			return err
 		}
-		cursor.mark(frame)
+		cursor.markReplayed(uint64(frame.MomentumHeight), frame.MomentumHash, frame.Hash)
 	}
-	return cursor, nil
+	return nil
 }
 
 // runTxLive blocks on the subscriber channel + ping ticker, applying
 // the optional per-address filter before each WS write. cursor
-// suppresses replay duplicates and duplicate live notifications by
-// hash without collapsing every account_block in the same momentum.
+// suppresses replay duplicates without collapsing every account_block in
+// the same momentum or hiding blocks re-announced after a reorganization.
 func runTxLive(
 	ctx context.Context,
 	conn *websocket.Conn,
 	sub *stream.Subscriber[*dto.AccountBlock],
 	addressFilter string,
-	cursor txStreamCursor,
+	cursor *streamCursor,
 ) {
+	cursor.replayDone()
 	pingTicker := time.NewTicker(streamPingInterval)
 	defer pingTicker.Stop()
 
@@ -241,13 +212,12 @@ func runTxLive(
 			if addressFilter != "" && ab.Address != addressFilter && ab.ToAddress != addressFilter {
 				continue
 			}
-			if cursor.seen(ab) {
+			if !cursor.accept(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash) {
 				continue
 			}
 			if err := writeTxFrame(ctx, conn, ab); err != nil {
 				return
 			}
-			cursor.mark(ab)
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

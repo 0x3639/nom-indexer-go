@@ -16,19 +16,7 @@ import (
 	"github.com/0x3639/nom-indexer-go/internal/api/httpx"
 	"github.com/0x3639/nom-indexer-go/internal/api/stream"
 	"github.com/0x3639/nom-indexer-go/internal/auth"
-	"github.com/0x3639/nom-indexer-go/internal/models"
 )
-
-// streamMomentumsRepo is the slice of MomentumRepository the stream
-// handler needs for replay. Defined as an interface so tests can swap
-// a fake without spinning up Postgres.
-//
-// ListByHeightRange exists specifically so replay is a single range
-// scan rather than N point lookups — see comment on replay().
-type streamMomentumsRepo interface {
-	GetLatest(ctx context.Context) (*models.Momentum, error)
-	ListByHeightRange(ctx context.Context, from, to uint64, limit int) ([]*models.Momentum, error)
-}
 
 // Tunables for the WebSocket connection. Sub-second precision matters
 // here because momentums commit on a ~10 s cadence.
@@ -71,7 +59,7 @@ const (
 //   - 1008 policy violation: auth failed (handled at upgrade time as 401).
 //   - 1011 internal: dispatch failure or db error.
 //   - 4000 slow_consumer: dispatch dropped frames; client must reconnect
-//     with from_height of the last momentum it saw.
+//     with from_height streamReorgWindow below the last height it saw.
 //
 //nolint:contextcheck // WS connection lifecycle is detached from r.Context by design — see body comment
 func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo streamMomentumsRepo) http.HandlerFunc {
@@ -103,7 +91,17 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 			fromHeight = n
 		}
 
-		// 3. Subscribe BEFORE upgrading the connection. Subscribe is
+		// 3. Load what the client is taken to have. This has to precede the
+		// subscription: a replacement that was already stored when we look
+		// must not have its event waiting in the subscription buffer.
+		cursor := newStreamCursor(fromHeight)
+		if err = cursor.loadBelowFloor(r.Context(), repo); err != nil {
+			httpx.WriteProblem(w, http.StatusInternalServerError,
+				"internal_error", "momentum stream could not read the starting height")
+			return
+		}
+
+		// 4. Subscribe BEFORE upgrading the connection. Subscribe is
 		// the gate that enforces:
 		//   - hub state (running?) — 503 if the LISTEN loop exited
 		//   - per-subject concurrent cap — 429 (stream bypasses the
@@ -130,7 +128,7 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 		}
 		defer sub.Close()
 
-		// 4. Upgrade. coder/websocket accepts any Origin by default,
+		// 5. Upgrade. coder/websocket accepts any Origin by default,
 		// which is what we want — auth is the trust boundary, not the
 		// browser origin.
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -159,17 +157,12 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 		ctx := conn.CloseRead(context.Background())
 
 		if fromHeight > 0 {
-			lastSent, err := replay(ctx, conn, repo, fromHeight)
-			if err != nil {
+			if err := replay(ctx, conn, repo, fromHeight, cursor); err != nil {
 				_ = conn.Close(websocket.StatusInternalError, "replay failed")
 				return
 			}
-			// Any live frame whose height we already replayed gets
-			// filtered in the live loop via lastSent.
-			runLive(ctx, conn, sub, lastSent)
-			return
 		}
-		runLive(ctx, conn, sub, 0)
+		runLive(ctx, conn, sub, cursor)
 	}
 }
 
@@ -193,25 +186,25 @@ func streamToken(r *http.Request) (token, code string) {
 }
 
 // replay pulls historical momentums from fromHeight up to the indexer's
-// current tip, writing each as a WS frame. Returns the height of the
-// last frame written so the live loop can skip duplicates that landed
-// in the hub during the scan. Caps the scan at streamReplayMaxRows.
+// current tip, writing each as a WS frame and recording it in cursor so
+// the live loop can skip duplicates that landed in the hub during the
+// scan. Caps the scan at streamReplayMaxRows.
 //
 // Implementation: a single range SELECT (ORDER BY height ASC, LIMIT
 // streamReplayMaxRows) — not N point lookups. On the production
 // 13M-row momentums table this turns a 5-second replay into a single
 // ~30 ms scan.
-func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo, fromHeight uint64) (uint64, error) {
+func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo, fromHeight uint64, cursor *streamCursor) error {
 	latest, err := repo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, nil // empty table — nothing to replay
+			return nil // empty table — nothing to replay
 		}
-		return 0, err
+		return err
 	}
 	end := latest.Height
 	if fromHeight > end {
-		return fromHeight - 1, nil
+		return nil
 	}
 	if end-fromHeight+1 > streamReplayMaxRows {
 		end = fromHeight + streamReplayMaxRows - 1
@@ -219,22 +212,22 @@ func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo,
 
 	rows, err := repo.ListByHeightRange(ctx, fromHeight, end, streamReplayMaxRows)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	var lastSent uint64
 	for _, m := range rows {
 		if err := writeFrame(ctx, conn, dto.FromMomentum(m)); err != nil {
-			return lastSent, err
+			return err
 		}
-		lastSent = m.Height
+		cursor.markReplayed(m.Height, m.Hash, m.Hash)
 	}
-	return lastSent, nil
+	return nil
 }
 
 // runLive blocks on the subscriber channel + a ping ticker until the
-// client goes away. lastSent suppresses any momentum height <= lastSent
-// so a replay that overlapped with live arrivals doesn't double-emit.
-func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*dto.Momentum], lastSent uint64) {
+// client goes away. cursor suppresses momentums the replay already sent,
+// while letting through heights re-announced after a reorganization.
+func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*dto.Momentum], cursor *streamCursor) {
+	cursor.replayDone()
 	pingTicker := time.NewTicker(streamPingInterval)
 	defer pingTicker.Stop()
 
@@ -253,13 +246,12 @@ func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*
 				_ = conn.Close(4000, "slow_consumer: reconnect with from_height")
 				return
 			}
-			if m.Height <= lastSent {
+			if !cursor.accept(m.Height, m.Hash, m.Hash) {
 				continue
 			}
 			if err := writeFrame(ctx, conn, m); err != nil {
 				return
 			}
-			lastSent = m.Height
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

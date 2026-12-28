@@ -17,8 +17,8 @@ Handler dispatch lives in `indexPillarContract` in
 
 | Method | Inputs (decoded) | Triggers |
 |---|---|---|
-| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`; if a descendant burn is present, record `slot_cost_qsr` + `spawn_timestamp` on the new `pillars` row. |
-| `UpdatePillar` | `name`, `producerAddress`, `rewardAddress`, plus `pillarOwner` (enriched by the caller) | Insert into `pillar_updates`. |
+| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` (the registration time the contract stores) and the `slot_cost_qsr` burned by the descendant call. |
+| `UpdatePillar` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`. |
 | `Delegate` | `name` (the pillar's name) | Update `accounts.delegate` + `delegation_start_timestamp`; close any open row in `delegations`; open a new row. |
 | `Undelegate` | (none) | Clear `accounts.delegate`; close the open `delegations` row. |
 | `Revoke` | `name` | Set `pillars.is_revoked = true` and `revoke_timestamp`, preserving the rest of the row's fields. |
@@ -27,18 +27,18 @@ Handler dispatch lives in `indexPillarContract` in
 
 - **Register / RegisterLegacy**
     - `pillar_updates`: append a row with the owner from `block.PairedAccountBlock.Address`.
-    - `pillars`: `UpdateSpawnInfoBatch` (only if the descendant burn to the Token contract is detected) sets `spawn_timestamp` and `slot_cost_qsr`. The actual pillar row appears on the next `updateCachedData` tick.
+    - `pillars`: `InsertRegisteredBatch` writes the row, so later momentums can resolve the new pillar. `Delegate` calls in the same momentum find it through an in-memory list. Rank, weight and the rest arrive on the next `updateCachedData` tick.
 - **UpdatePillar**
-    - `pillar_updates`: append a row using the `pillarOwner` input enriched by `processAccountBlocks` (looked up via the cached `pillarNameToOwner` map for the supplied `name`).
+    - `pillar_updates`: append a row. The owner is the sender of the call, because the contract accepts `UpdatePillar` only from the pillar's owner.
 - **Delegate**
-    - Looks up the target pillar's owner via `getPillarOwnerAddress(name)`.
+    - Looks up the target pillar's owner: first among the pillars registered earlier in the same momentum, then via `resolvePillarOwner(name, height)`, which reads `pillar_updates` as of that height and then the cached pillar map. If the name is unknown, the delegation is skipped with a warning.
     - `accounts.delegate` / `delegation_start_timestamp`: updated for the delegator (`block.PairedAccountBlock.Address`).
     - `delegations`: `CloseActiveBatch(delegator, ts)` + `OpenBatch(delegator, pillar_owner, ts)`.
 - **Undelegate**
     - `accounts.delegate`: cleared to `''`, `delegation_start_timestamp` reset to 0.
     - `delegations`: `CloseActiveBatch(delegator, ts)` only.
 - **Revoke**
-    - `pillars`: `SetAsRevokedBatch(owner, name, ts)` — see
+    - `pillars`: `SetAsRevokedBatch(owner, name, ts)`, only if the row holds that name — see
       [`schema/pillars.md`](../schema/pillars.md) for the preserved-fields
       contract.
 

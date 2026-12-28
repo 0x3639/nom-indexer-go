@@ -134,10 +134,11 @@ retries the height — so per-row inserts should be idempotent under retry:
   `ON CONFLICT … DO UPDATE SET …`.
 - A handful of additive counters (`cumulative_rewards.amount`) use
   `DO UPDATE SET amount = existing + EXCLUDED` — these are **not** safe to
-  re-run blindly outside the original transaction. The one-shot backfill
-  scripts in [`scripts/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts)
-  must use `ON CONFLICT (hash) DO NOTHING` on the event-keyed table and rely
-  on the `RowsAffected()` skip to avoid double-counting.
+  re-run blindly outside the original transaction. The one-shot scripts in
+  [`scripts/`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts)
+  must rebuild such a table as a whole, not add to it.
+- `momentums` is a plain `INSERT`. A height that is already stored is an error,
+  so a momentum can never be counted twice.
 
 ## When this page changes
 

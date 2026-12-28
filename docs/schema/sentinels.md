@@ -16,7 +16,7 @@ sentinel-class rewards.
 | Column | Type | Null | Default | Notes |
 |---|---|---|---|---|
 | `owner` | `TEXT` | NO | — | Primary key. Sentinel's controlling address. |
-| `registration_timestamp` | `BIGINT` | NO | — | Unix seconds of registration. |
+| `registration_timestamp` | `BIGINT` | NO | — | Unix seconds of the momentum the registration acknowledged, as the contract stores it. |
 | `is_revocable` | `BOOLEAN` | NO | — | Whether the sentinel can be revoked now. |
 | `revoke_cooldown` | `TEXT` | NO | — | Seconds remaining (stringified to match SDK shape). |
 | `active` | `BOOLEAN` | NO | — | Whether the sentinel is currently active. |
@@ -36,7 +36,11 @@ sentinel-class rewards.
 
 - **`UpsertBatch`** from `updateCachedData` in
   [`internal/indexer/indexer.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/indexer.go).
-  Paginated `GetAllActive` calls populate the full active set every 5 min.
+  Paginated `GetAllActive` calls refresh the full active set every 5 min.
+  A sentinel whose `Revoke` call was accepted stays inactive, even if the node's
+  list is older than the revocation.
+- **`InsertRegisteredBatch`** from the Sentinel `Register` handler, so a new
+  sentinel appears in the momentum that registered it.
 - **`SetInactiveBatch`** from the Sentinel `Revoke` handler in
   [`internal/indexer/embedded.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/embedded.go).
 
@@ -51,6 +55,6 @@ sentinel-class rewards.
 - `revoke_cooldown` is `TEXT`, not numeric — it mirrors the SDK's
   stringified representation. Convert with `::bigint` in queries if you
   need ordering.
-- Only `Revoke` events are indexed for state changes; new registrations
-  appear via the 5-min cached-data refresh, not on the block they happened
-  in.
+- `is_revocable` and `revoke_cooldown` change with time, not with blocks. They
+  are only as fresh as the last 5-minute refresh, and a row that has just been
+  registered holds placeholders until then.

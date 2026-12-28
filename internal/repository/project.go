@@ -152,5 +152,5 @@ func (r *ProjectRepository) GetAll(ctx context.Context) ([]*models.Project, erro
 		}
 		projects = append(projects, &p)
 	}
-	return projects, nil
+	return projects, rows.Err()
 }
