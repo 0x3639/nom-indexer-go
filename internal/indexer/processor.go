@@ -53,6 +53,10 @@ type processOptions struct {
 	// extendsTip makes the transaction wait for other writers and fail with
 	// errTipMoved unless the momentum directly follows the stored tip. Callers
 	// that leave it unset must hold the lock themselves (see beginRepair).
+	//
+	// Only such momentums are announced to the streaming API. Its clients take a
+	// height they already passed for a reorganization and discard everything
+	// from there on, which would be wrong for a gap that a repair filled.
 	extendsTip bool
 	// indexedBlocks is set when repairing a momentum whose row already exists:
 	// it holds the block hashes already stored for it. Those blocks, except for
@@ -101,7 +105,7 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 	}
 
 	if !repairing {
-		if err := i.queueMomentum(ctx, batch, m); err != nil {
+		if err := i.queueMomentum(ctx, batch, m, opts); err != nil {
 			return err
 		}
 	}
@@ -175,8 +179,8 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 }
 
 // queueMomentum queues the momentum-level writes: the producing pillar's
-// counter, the momentums row and its NOTIFY.
-func (i *Indexer) queueMomentum(ctx context.Context, batch *pgx.Batch, m *api.Momentum) error {
+// counter, the momentums row and, if it extends the tip, its NOTIFY.
+func (i *Indexer) queueMomentum(ctx context.Context, batch *pgx.Batch, m *api.Momentum, opts processOptions) error {
 	// Get pillar info for this momentum
 	producerOwner, producerName := i.getPillarInfoForProducer(ctx, m.Producer.String(), m.Height)
 
@@ -196,6 +200,9 @@ func (i *Indexer) queueMomentum(ctx context.Context, batch *pgx.Batch, m *api.Mo
 		ProducerName:  producerName,
 	}
 	i.repos.Momentum.InsertBatch(ctx, batch, momentum)
+	if !opts.extendsTip {
+		return nil
+	}
 
 	// Queue NOTIFY in the same transaction as the row writes. Postgres
 	// delivers NOTIFY only when the transaction commits, so live stream
@@ -459,8 +466,10 @@ func (i *Indexer) processAccountBlocks(ctx context.Context, batch *pgx.Batch, m 
 		// commit, so subscribers never see an event for a rolled-back
 		// block. A payload marshal failure rolls the whole momentum
 		// back via the normal retry path.
-		if err = queueAccountBlockNotify(batch, accountBlock, txData); err != nil {
-			return nil, fmt.Errorf("queue account_block %s notify: %w", accountBlock.Hash, err)
+		if opts.extendsTip {
+			if err = queueAccountBlockNotify(batch, accountBlock, txData); err != nil {
+				return nil, fmt.Errorf("queue account_block %s notify: %w", accountBlock.Hash, err)
+			}
 		}
 
 		// Collect an account_block.inserted webhook event (emitted by

@@ -74,7 +74,7 @@ correct, but upgrading does not repair every existing row.
 | Rewards missing, and refunds recorded as rewards | [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) |
 | Votes the contract refused; votes stored under the producer address | [`scripts/repair-votes`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) |
 | Stakes and fusions marked inactive by a refused cancel | Reindex |
-| Stake times one momentum late | Reindex |
+| Stake times, and `pillars.spawn_timestamp` and `revoke_timestamp`, one momentum late | Reindex |
 | Other rows created by refused calls, such as `pillar_updates` or `delegations` | Reindex |
 | `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
 | Rows from momentums a reorganization replaced | Reindex |
@@ -96,6 +96,21 @@ that API consumers rely on.
 
 **Mitigation:** None today. [`pillar_updates`](../schema/pillar_updates.md)
 does have every pillar's registrations and updates.
+
+## A pillar or sentinel from an abandoned branch can remain
+
+**What:** [`pillars`](../schema/pillars.md) or
+[`sentinels`](../schema/sentinels.md) can keep a row for a registration that a
+chain reorganization undid.
+
+**Why:** The cached-data refresh stores what the node lists, every five minutes
+and outside the undo log. If it runs after the node accepts a registration but
+before the indexer has indexed it, a rollback does not remove the row. The
+registration must also not be included again on the new branch, so this is
+very unlikely.
+
+**Mitigation:** Compare with the node (`embedded.pillar.getAll`,
+`embedded.sentinel.getAllActive`) and delete the row, or reindex.
 
 ## Genesis fusions and delegations are missing
 

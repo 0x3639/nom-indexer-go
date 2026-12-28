@@ -10,8 +10,8 @@ One row per PTLC (point-time-locked contract) entry. A PTLC works like an
 [HTLC](htlcs.md), but the lock is a public key ("point") instead of a hash, and
 it opens with a **signature** instead of a preimage. The sender **Creates** an
 entry with a point lock and an expiry. Whoever can sign for the point can
-**Unlock** it. After expiry the sender can **Reclaim** it, or earlier with a
-signature for an optional second lock, the reclaim lock.
+**Unlock** it. After expiry the sender can **Reclaim** it. If the entry has the
+optional second lock, the reclaim lock, that takes a signature for it too.
 
 The PTLC contract exists only on go-zenon-v1 networks where the PTLC spork is
 active. On other networks this table stays empty.

@@ -103,7 +103,7 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 				GiveMomentumRewardPercentage: update.GiveMomentumRewardPercentage,
 				GiveDelegateRewardPercentage: update.GiveDelegateRewardPercentage,
 				SlotCostQsr:                  slotCostQsr,
-				SpawnTimestamp:               int64(m.TimestampUnix),
+				SpawnTimestamp:               i.contractTime(ctx, block, m),
 			})
 		}
 	case "UpdatePillar":
@@ -165,7 +165,7 @@ func (i *Indexer) indexPillarContract(ctx context.Context, batch *pgx.Batch, blo
 		pillarName := txData.Inputs["name"]
 		if pillarName != "" && block.PairedAccountBlock != nil {
 			pillarOwner := block.PairedAccountBlock.Address.String()
-			i.repos.Pillar.SetAsRevokedBatch(batch, pillarOwner, pillarName, int64(m.TimestampUnix))
+			i.repos.Pillar.SetAsRevokedBatch(batch, pillarOwner, pillarName, i.contractTime(ctx, block, m))
 			i.logger.Debug("pillar revoked",
 				zap.String("name", pillarName),
 				zap.String("owner", pillarOwner))

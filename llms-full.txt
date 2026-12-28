@@ -1659,7 +1659,11 @@ missed or duplicated event cannot create a gap.
 for {
     tip := latest indexed momentum                       // wrapped in withRetry
     frontier := LedgerApi.GetFrontierMomentum()          // wrapped in withRetry
-    if tip.Height >= frontier.Height { return }          // caught up
+    if tip.Height > frontier.Height { return }           // the node is behind
+    if tip.Height == frontier.Height {
+        if tip.Hash == frontier.Hash { return }          // caught up
+        rollbackReorg(); continue
+    }
 
     for _, m := range GetMomentumsByHeight(tip.Height+1, 100) {
         if m.Height != tip.Height+1 { return error }     // never skip a height
@@ -1688,7 +1692,8 @@ Key properties:
 
 A Zenon node can replace its most recent momentums, up to 30 of them, when it
 switches to a stronger branch. `catchUp` notices because the next momentum does
-not build on the stored tip. `rollbackReorg`
+not build on the stored tip, or because the node's frontier has the same height
+as the stored tip but another hash. `rollbackReorg`
 ([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
 then:
 
@@ -4132,7 +4137,7 @@ Handler dispatch lives in `indexPillarContract` in
 
 | Method | Inputs (decoded) | Triggers |
 |---|---|---|
-| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` and the `slot_cost_qsr` burned by the descendant call. |
+| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` (the registration time the contract stores) and the `slot_cost_qsr` burned by the descendant call. |
 | `UpdatePillar` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`. |
 | `Delegate` | `name` (the pillar's name) | Update `accounts.delegate` + `delegation_start_timestamp`; close any open row in `delegations`; open a new row. |
 | `Undelegate` | (none) | Clear `accounts.delegate`; close the open `delegations` row. |
@@ -5577,6 +5582,10 @@ Before the repair, the backfill rolls back the momentums that are still in the
 [undo log](../schema/momentum_undo.md), about the last 60, and the indexer
 indexes them again. Otherwise a later chain reorganization could bring back rows
 from before the repair.
+
+The [streaming API](../api/index.md) sends the momentums that are indexed again,
+but not the gaps that were filled: to its clients, an old height means that
+everything from there on was replaced.
 
 ### After filling gaps
 
@@ -7888,7 +7897,7 @@ correct, but upgrading does not repair every existing row.
 | Rewards missing, and refunds recorded as rewards | [`scripts/backfill-rewards`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/backfill-rewards) |
 | Votes the contract refused; votes stored under the producer address | [`scripts/repair-votes`](https://github.com/0x3639/nom-indexer-go/tree/main/scripts/repair-votes) |
 | Stakes and fusions marked inactive by a refused cancel | Reindex |
-| Stake times one momentum late | Reindex |
+| Stake times, and `pillars.spawn_timestamp` and `revoke_timestamp`, one momentum late | Reindex |
 | Other rows created by refused calls, such as `pillar_updates` or `delegations` | Reindex |
 | `accounts.znn_received` / `qsr_received` missing normal receives | Reindex |
 | Rows from momentums a reorganization replaced | Reindex |
@@ -7910,6 +7919,21 @@ that API consumers rely on.
 
 **Mitigation:** None today. [`pillar_updates`](../schema/pillar_updates.md)
 does have every pillar's registrations and updates.
+
+## A pillar or sentinel from an abandoned branch can remain
+
+**What:** [`pillars`](../schema/pillars.md) or
+[`sentinels`](../schema/sentinels.md) can keep a row for a registration that a
+chain reorganization undid.
+
+**Why:** The cached-data refresh stores what the node lists, every five minutes
+and outside the undo log. If it runs after the node accepts a registration but
+before the indexer has indexed it, a rollback does not remove the row. The
+registration must also not be included again on the new branch, so this is
+very unlikely.
+
+**Mitigation:** Compare with the node (`embedded.pillar.getAll`,
+`embedded.sentinel.getAllActive`) and delete the row, or reindex.
 
 ## Genesis fusions and delegations are missing
 
@@ -10171,8 +10195,8 @@ One row per PTLC (point-time-locked contract) entry. A PTLC works like an
 [HTLC](htlcs.md), but the lock is a public key ("point") instead of a hash, and
 it opens with a **signature** instead of a preimage. The sender **Creates** an
 entry with a point lock and an expiry. Whoever can sign for the point can
-**Unlock** it. After expiry the sender can **Reclaim** it, or earlier with a
-signature for an optional second lock, the reclaim lock.
+**Unlock** it. After expiry the sender can **Reclaim** it. If the entry has the
+optional second lock, the reclaim lock, that takes a signature for it too.
 
 The PTLC contract exists only on go-zenon-v1 networks where the PTLC spork is
 active. On other networks this table stays empty.

@@ -61,6 +61,10 @@ Before the repair, the backfill rolls back the momentums that are still in the
 indexes them again. Otherwise a later chain reorganization could bring back rows
 from before the repair.
 
+The [streaming API](../api/index.md) sends the momentums that are indexed again,
+but not the gaps that were filled: to its clients, an old height means that
+everything from there on was replaced.
+
 ### After filling gaps
 
 - Run `scripts/backfill-rewards` (below). A reward whose claim was in a gap is

@@ -3,7 +3,8 @@
 -- PTLC contract exists on go-zenon-v1 networks once the PTLC spork is active.
 -- A PTLC is Created by the time-locked party, Unlocked (directly or by proxy)
 -- with a signature for the point lock, or Reclaimed by the time-locked party
--- after expiry, or earlier with a signature for the optional reclaim lock.
+-- after expiry. An entry with the optional reclaim lock can only be reclaimed
+-- with a signature for that lock.
 CREATE TABLE IF NOT EXISTS ptlcs (
     id                    TEXT PRIMARY KEY,           -- creating send-block hash (64-hex)
     time_locked_address   TEXT   NOT NULL DEFAULT '', -- can Reclaim (sender)

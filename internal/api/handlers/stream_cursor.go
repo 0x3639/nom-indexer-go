@@ -9,9 +9,9 @@ import (
 
 // streamReorgWindow is the number of recent heights the indexer may announce
 // again, because a reorganization replaced them or a repair indexed them anew.
-// It is the size of the indexer's undo log. Anything older is a gap that a
-// backfill filled. Sending that would tell the client to discard everything it
-// has above.
+// It is the size of the indexer's undo log. The indexer does not announce older
+// heights. An indexer from before migration 019 does when it fills a gap, and
+// sending that would tell the client to discard everything it has above.
 const streamReorgWindow = 60
 
 // streamOverlap is how long after the replay an event may still announce

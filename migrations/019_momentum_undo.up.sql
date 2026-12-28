@@ -92,9 +92,12 @@ $$ LANGUAGE plpgsql;
 -- the per-momentum transactions run this first: the journal holds copies of rows
 -- from before the repair, and a later rollback would bring those back. What is
 -- left is too old to be reorganized, and the indexer indexes the rest again.
+-- Entries below a stretch indexed without the journal cannot be used any more, so
+-- they are dropped.
 CREATE OR REPLACE FUNCTION rollback_journaled_momentums() RETURNS BIGINT AS $$
 DECLARE
-    base BIGINT;
+    base    BIGINT;
+    removed BIGINT;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('nom_indexer.momentums'));
     SELECT m.height INTO base FROM momentums m
@@ -102,7 +105,9 @@ BEGIN
         SELECT 1 FROM momentum_undo u
         WHERE u.height = m.height AND u.table_name = 'momentums' AND u.op = 'INSERT')
     ORDER BY m.height DESC LIMIT 1;
-    RETURN rollback_momentums(COALESCE(base, 0));
+    removed := rollback_momentums(COALESCE(base, 0));
+    DELETE FROM momentum_undo;
+    RETURN removed;
 END;
 $$ LANGUAGE plpgsql;
 

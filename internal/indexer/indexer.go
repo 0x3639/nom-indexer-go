@@ -355,8 +355,9 @@ const catchUpBatchSize = 100
 // only path that advances the indexed height: historical sync and live updates
 // both go through it, so a height is never skipped or indexed twice.
 //
-// Each momentum must build on the one indexed before it. If it does not, the
-// chain reorganized, and the orphaned momentums are rolled back first.
+// Each momentum must build on the one indexed before it, and the last one must
+// be the node's frontier. If not, the chain reorganized, and the orphaned
+// momentums are rolled back first.
 func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -376,19 +377,26 @@ func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 		}
 
 		var frontierHeight uint64
+		var frontierHash string
 		if err := withRetry(ctx, i.logger, "GetFrontierMomentum", func() error {
 			m, err := i.client().LedgerApi.GetFrontierMomentum()
 			if err != nil {
 				return err
 			}
-			frontierHeight = m.Height
+			frontierHeight, frontierHash = m.Height, m.Hash.String()
 			return nil
 		}); err != nil {
 			return 0, fmt.Errorf("failed to get frontier momentum: %w", err)
 		}
 
-		if tip.Height >= frontierHeight {
+		if tip.Height > frontierHeight || (tip.Height == frontierHeight && tip.Hash == frontierHash) {
 			return tip.Height, nil
+		}
+		if tip.Height == frontierHeight { // the node switched to a branch of the same length
+			if err := i.rollbackReorg(ctx, tip); err != nil {
+				return 0, err
+			}
+			continue
 		}
 
 		startHeight := tip.Height + 1

@@ -20,6 +20,7 @@ import (
 	"github.com/0x3639/znn-sdk-go/embedded"
 	"github.com/0x3639/znn-sdk-go/rpc_client"
 	"github.com/0x3639/znn-sdk-go/utils"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
@@ -382,6 +383,31 @@ func TestIntegration_Reorg_MatchesFreshIndexOfWinningBranch(t *testing.T) {
 	diffTables(t, dumpTables(t), want)
 }
 
+// A branch of the same length replaces the tip without extending it. The next
+// momentum would reveal that, but the stored tip should not be wrong until then.
+func TestIntegration_Reorg_ToABranchOfTheSameHeight(t *testing.T) {
+	base := baseChain(t)
+	addBranchActivity(t, base, 100)
+	loser, winner := base.fork(5, 1000), base.fork(5, 2000)
+	addBranchActivity(t, loser, 7)
+	addBranchActivity(t, winner, 9)
+
+	idx, _ := newSyncIndexer(t, winner)
+	mustCatchUp(t, idx, 7)
+	want := dumpTables(t)
+
+	idx, node := newSyncIndexer(t, loser)
+	mustCatchUp(t, idx, 7)
+	node.set(winner)
+	mustCatchUp(t, idx, 7)
+	diffTables(t, dumpTables(t), want)
+
+	// A node that is merely behind proves nothing about the stored tip.
+	node.set(base)
+	mustCatchUp(t, idx, 7)
+	diffTables(t, dumpTables(t), want)
+}
+
 // A node on an unrelated chain must not cause a rollback.
 func TestIntegration_Reorg_RefusesUnrelatedChain(t *testing.T) {
 	ours := baseChain(t)
@@ -510,8 +536,9 @@ func TestIntegration_ContractStateMatchesNode(t *testing.T) {
 	c.momentum(receives...)
 
 	revoke := c.userSend(alice, types.SentinelContract, types.ZnnTokenStandard, 0, encode(t, "sentinel", "Revoke"))
-	c.momentum(revoke)
-	c.momentum(c.contractReceive(revoke, callOK))
+	revokePillar := c.userSend(bob, types.PillarContract, types.ZnnTokenStandard, 0, encode(t, "pillar", "Revoke", "new-pillar"))
+	c.momentum(revoke, revokePillar)
+	c.momentum(c.contractReceive(revoke, callOK), c.contractReceive(revokePillar, callOK))
 
 	idx, _ := newSyncIndexer(t, c)
 	mustCatchUp(t, idx, 6)
@@ -528,7 +555,8 @@ func TestIntegration_ContractStateMatchesNode(t *testing.T) {
 		"fusion":   {`SELECT COUNT(*) FROM fusions WHERE momentum_height = 4 AND expiration_height = 3603`, nil},
 		"sentinel": {`SELECT COUNT(*) FROM sentinels WHERE owner = $1 AND registration_timestamp = $2 AND NOT active`, []any{alice.String(), acknowledged}},
 		"pillar": {`SELECT COUNT(*) FROM pillars WHERE name = 'new-pillar' AND owner_address = $1 AND withdraw_address = $2
-			AND slot_cost_qsr = 160000 AND spawn_timestamp > 0 AND NOT is_revoked`, []any{bob.String(), alice.String()}},
+			AND slot_cost_qsr = 160000 AND spawn_timestamp = $3 AND is_revoked AND revoke_timestamp = $4`,
+			[]any{bob.String(), alice.String(), acknowledged, int64(c.momentums[4].TimestampUnix)}},
 	} {
 		if n := queryInt(t, query.sql, query.args...); n != 1 {
 			t.Errorf("%s row does not match the contract's state", name)
@@ -705,6 +733,115 @@ func TestIntegration_Backfill_RestoresAnyLostBlock(t *testing.T) {
 				diffTables(t, dumpTables(t), want)
 			})
 		}
+	}
+}
+
+// announcedHeights returns the heights the statements run by f announce to the
+// streaming API, per channel.
+func announcedHeights(t *testing.T, f func()) map[string][]uint64 {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.ConnectConfig(ctx, testPool.Config().ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, `LISTEN momentum_new; LISTEN account_block_new; LISTEN test_done`); err != nil {
+		t.Fatal(err)
+	}
+	f()
+	// Notifications arrive in commit order, so this one marks the end.
+	if _, err := testPool.Exec(ctx, `NOTIFY test_done`); err != nil {
+		t.Fatal(err)
+	}
+	heights := map[string][]uint64{}
+	for {
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		n, err := conn.WaitForNotification(waitCtx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.Channel == "test_done" {
+			return heights
+		}
+		var event struct {
+			Height         uint64 `json:"height"`
+			MomentumHeight uint64 `json:"momentum_height"`
+		}
+		if err := json.Unmarshal([]byte(n.Payload), &event); err != nil {
+			t.Fatal(err)
+		}
+		if n.Channel == "account_block_new" {
+			event.Height = event.MomentumHeight
+		}
+		if seen := heights[n.Channel]; len(seen) == 0 || seen[len(seen)-1] != event.Height {
+			heights[n.Channel] = append(seen, event.Height)
+		}
+	}
+}
+
+// To stream clients, a height they already passed means that everything from
+// there on was replaced. A filled gap must not look like that.
+func TestIntegration_Backfill_DoesNotAnnounceFilledGaps(t *testing.T) {
+	ctx := context.Background()
+	c := baseChain(t)
+	addBranchActivity(t, c, 100)
+	addBranchActivity(t, c, 3)
+
+	for name, damage := range map[string]string{
+		"missing momentum": `WITH b AS (DELETE FROM account_blocks WHERE momentum_height = 4) DELETE FROM momentums WHERE height = 4`,
+		"missing block":    `DELETE FROM account_blocks WHERE hash = (SELECT MIN(hash) FROM account_blocks WHERE momentum_height = 4)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			idx, _ := newSyncIndexer(t, c)
+			mustCatchUp(t, idx, 7)
+			forgetUndo(t, 5) // an undo log shorter than its window
+			if _, err := testPool.Exec(ctx, damage); err != nil {
+				t.Fatal(err)
+			}
+			got := announcedHeights(t, func() {
+				if err := idx.Backfill(ctx); err != nil {
+					t.Fatalf("Backfill: %v", err)
+				}
+			})
+			if len(got) != 0 {
+				t.Errorf("backfill announced %v, want nothing", got)
+			}
+			if n := queryInt(t, `SELECT COUNT(*) FROM momentums WHERE height = 4 AND tx_count =
+				(SELECT COUNT(*) FROM account_blocks WHERE momentum_height = 4)`); n != 1 {
+				t.Error("gap was not filled")
+			}
+
+			// What the backfill rolled back is announced when it is indexed again.
+			got = announcedHeights(t, func() { mustCatchUp(t, idx, 7) })
+			want := map[string][]uint64{"momentum_new": {6, 7}, "account_block_new": {6, 7}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("catch-up announced %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// Entries below a stretch that was indexed without the undo log hold rows from
+// before the repair too.
+func TestIntegration_RepairLeavesNoUndoEntries(t *testing.T) {
+	ctx := context.Background()
+	c := baseChain(t)
+	addBranchActivity(t, c, 100)
+	idx, _ := newSyncIndexer(t, c)
+	mustCatchUp(t, idx, 5)
+	if _, err := testPool.Exec(ctx, `DELETE FROM momentum_undo WHERE height = 4`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, `SELECT rollback_journaled_momentums()`); err != nil {
+		t.Fatal(err)
+	}
+	if tip := queryInt(t, `SELECT MAX(height) FROM momentums`); tip != 4 {
+		t.Errorf("tip = %d, want 4", tip)
+	}
+	if n := queryInt(t, `SELECT COUNT(*) FROM momentum_undo`); n != 0 {
+		t.Errorf("%d undo entries left", n)
 	}
 }
 

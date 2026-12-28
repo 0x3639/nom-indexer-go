@@ -17,7 +17,7 @@ Handler dispatch lives in `indexPillarContract` in
 
 | Method | Inputs (decoded) | Triggers |
 |---|---|---|
-| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` and the `slot_cost_qsr` burned by the descendant call. |
+| `Register`, `RegisterLegacy` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates` and `pillars`, with `spawn_timestamp` (the registration time the contract stores) and the `slot_cost_qsr` burned by the descendant call. |
 | `UpdatePillar` | `name`, `producerAddress`, `rewardAddress` | Insert into `pillar_updates`. |
 | `Delegate` | `name` (the pillar's name) | Update `accounts.delegate` + `delegation_start_timestamp`; close any open row in `delegations`; open a new row. |
 | `Undelegate` | (none) | Clear `accounts.delegate`; close the open `delegations` row. |

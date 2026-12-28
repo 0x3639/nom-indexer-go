@@ -25,7 +25,11 @@ missed or duplicated event cannot create a gap.
 for {
     tip := latest indexed momentum                       // wrapped in withRetry
     frontier := LedgerApi.GetFrontierMomentum()          // wrapped in withRetry
-    if tip.Height >= frontier.Height { return }          // caught up
+    if tip.Height > frontier.Height { return }           // the node is behind
+    if tip.Height == frontier.Height {
+        if tip.Hash == frontier.Hash { return }          // caught up
+        rollbackReorg(); continue
+    }
 
     for _, m := range GetMomentumsByHeight(tip.Height+1, 100) {
         if m.Height != tip.Height+1 { return error }     // never skip a height
@@ -54,7 +58,8 @@ Key properties:
 
 A Zenon node can replace its most recent momentums, up to 30 of them, when it
 switches to a stronger branch. `catchUp` notices because the next momentum does
-not build on the stored tip. `rollbackReorg`
+not build on the stored tip, or because the node's frontier has the same height
+as the stored tip but another hash. `rollbackReorg`
 ([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
 then:
 
