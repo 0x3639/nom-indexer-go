@@ -91,7 +91,7 @@ type streamMomentumsRepo interface {
 }
 
 // loadBelowFloor reads the momentums the client is taken to have below the
-// height it asked to start from.
+// height it asked to start from. Call it before subscribing to the hub.
 func (c *streamCursor) loadBelowFloor(ctx context.Context, repo streamMomentumsRepo) error {
 	if c.floor <= 1 {
 		return nil

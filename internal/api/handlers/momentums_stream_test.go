@@ -22,8 +22,9 @@ import (
 
 // fakeStreamRepo satisfies streamMomentumsRepo for replay tests.
 type fakeStreamRepo struct {
-	latest *models.Momentum
-	byH    map[uint64]*models.Momentum
+	latest  *models.Momentum
+	byH     map[uint64]*models.Momentum
+	onRange func() // called by ListByHeightRange
 }
 
 func (f *fakeStreamRepo) GetLatest(_ context.Context) (*models.Momentum, error) {
@@ -34,6 +35,9 @@ func (f *fakeStreamRepo) GetLatest(_ context.Context) (*models.Momentum, error) 
 }
 
 func (f *fakeStreamRepo) ListByHeightRange(_ context.Context, from, to uint64, limit int) ([]*models.Momentum, error) {
+	if f.onRange != nil {
+		f.onRange()
+	}
 	var out []*models.Momentum
 	for h := from; h <= to; h++ {
 		if m, ok := f.byH[h]; ok {
@@ -216,6 +220,41 @@ func TestStream_ReplayFromHeight(t *testing.T) {
 		hubDispatch(hub, m)
 	}
 	expect("h7b", "h8b", "h11b", "h12b")
+}
+
+// Otherwise a replacement that is stored and announced in between looks like
+// something the client already has, and is dropped.
+func TestStreams_ReadBelowFromHeightBeforeSubscribing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dial := func(url string, signer *auth.Signer) {
+		t.Helper()
+		tok, _ := signer.Issue("order", time.Hour, []string{"read"})
+		conn, _, err := websocket.Dial(ctx, url+"?token="+tok+"&from_height=8", nil)
+		if err != nil {
+			t.Fatalf("ws dial: %v", err)
+		}
+		_ = conn.CloseNow()
+	}
+
+	momentums := &fakeStreamRepo{}
+	url, signer, hub, cleanup := newStreamHarness(t, momentums)
+	defer cleanup()
+	first := make(chan int, 10)
+	momentums.onRange = func() { first <- hub.SubscriberCount() }
+	dial(url, signer)
+	if n := <-first; n != 0 {
+		t.Error("momentum stream subscribed first")
+	}
+
+	txMomentums := &fakeTxMomentumRepo{}
+	url, signer, txHub, cleanup := newTxStreamHarness(t, &fakeTxRepo{}, txMomentums)
+	defer cleanup()
+	txMomentums.onRange = func() { first <- txHub.SubscriberCount() }
+	dial(url, signer)
+	if n := <-first; n != 0 {
+		t.Error("transaction stream subscribed first")
+	}
 }
 
 func TestStream_InvalidFromHeight(t *testing.T) {

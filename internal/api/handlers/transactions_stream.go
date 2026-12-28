@@ -85,7 +85,17 @@ func TransactionsStream(
 		}
 		addressFilter := r.URL.Query().Get("address")
 
-		// 3. Subscribe BEFORE upgrade so failures surface as plain HTTP.
+		// 3. Load what the client is taken to have. This has to precede the
+		// subscription: a replacement that was already stored when we look
+		// must not have its event waiting in the subscription buffer.
+		cursor := newStreamCursor(uint64(fromMomentumHeight))
+		if err = cursor.loadBelowFloor(r.Context(), momentumRepo); err != nil {
+			httpx.WriteProblem(w, http.StatusInternalServerError,
+				"internal_error", "transactions stream could not read the starting height")
+			return
+		}
+
+		// 4. Subscribe BEFORE upgrade so failures surface as plain HTTP.
 		sub, err := hub.Subscribe(subject)
 		if err != nil {
 			switch {
@@ -105,7 +115,7 @@ func TransactionsStream(
 		}
 		defer sub.Close()
 
-		// 4. Upgrade.
+		// 5. Upgrade.
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 		})
@@ -115,8 +125,7 @@ func TransactionsStream(
 		defer func() { _ = conn.CloseNow() }()
 		ctx := conn.CloseRead(context.Background())
 
-		// 5. Optional replay + filter + live.
-		cursor := newStreamCursor(uint64(fromMomentumHeight))
+		// 6. Optional replay + filter + live.
 		if fromMomentumHeight > 0 {
 			if err := replayTransactions(ctx, conn, txRepo, momentumRepo, fromMomentumHeight, addressFilter, cursor); err != nil {
 				_ = conn.Close(websocket.StatusInternalError, "replay failed")
@@ -141,9 +150,6 @@ func replayTransactions(
 	addressFilter string,
 	cursor *streamCursor,
 ) error {
-	if err := cursor.loadBelowFloor(ctx, momentumRepo); err != nil {
-		return err
-	}
 	latest, err := momentumRepo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

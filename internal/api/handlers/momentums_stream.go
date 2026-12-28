@@ -91,7 +91,17 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 			fromHeight = n
 		}
 
-		// 3. Subscribe BEFORE upgrading the connection. Subscribe is
+		// 3. Load what the client is taken to have. This has to precede the
+		// subscription: a replacement that was already stored when we look
+		// must not have its event waiting in the subscription buffer.
+		cursor := newStreamCursor(fromHeight)
+		if err = cursor.loadBelowFloor(r.Context(), repo); err != nil {
+			httpx.WriteProblem(w, http.StatusInternalServerError,
+				"internal_error", "momentum stream could not read the starting height")
+			return
+		}
+
+		// 4. Subscribe BEFORE upgrading the connection. Subscribe is
 		// the gate that enforces:
 		//   - hub state (running?) — 503 if the LISTEN loop exited
 		//   - per-subject concurrent cap — 429 (stream bypasses the
@@ -118,7 +128,7 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 		}
 		defer sub.Close()
 
-		// 4. Upgrade. coder/websocket accepts any Origin by default,
+		// 5. Upgrade. coder/websocket accepts any Origin by default,
 		// which is what we want — auth is the trust boundary, not the
 		// browser origin.
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -146,7 +156,6 @@ func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo s
 		//nolint:contextcheck // WS connection outlives r.Context by design
 		ctx := conn.CloseRead(context.Background())
 
-		cursor := newStreamCursor(fromHeight)
 		if fromHeight > 0 {
 			if err := replay(ctx, conn, repo, fromHeight, cursor); err != nil {
 				_ = conn.Close(websocket.StatusInternalError, "replay failed")
@@ -186,9 +195,6 @@ func streamToken(r *http.Request) (token, code string) {
 // 13M-row momentums table this turns a 5-second replay into a single
 // ~30 ms scan.
 func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo, fromHeight uint64, cursor *streamCursor) error {
-	if err := cursor.loadBelowFloor(ctx, repo); err != nil {
-		return err
-	}
 	latest, err := repo.GetLatest(ctx)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

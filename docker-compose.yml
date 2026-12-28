@@ -22,10 +22,9 @@ services:
   # default `docker compose up -d` keeps using the configured NODE_URL_WS
   # (default wss://test.hc1node.com) without building go-zenon from source.
   #
-  # Bring up with:
+  # First set NODE_URL_WS=ws://znnd:35998 in .env so the indexer points at
+  # this container instead of the public test node, then run
   #   docker compose --profile local-node up -d --build
-  # Then set NODE_URL_WS=ws://znnd:35998 in .env so the indexer points at
-  # this container instead of the public test node.
   znnd-bootstrap:
     profiles: ["local-node"]
     build:
