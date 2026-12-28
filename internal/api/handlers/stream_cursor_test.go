@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/0x3639/nom-indexer-go/internal/models"
 )
@@ -28,6 +29,7 @@ func TestStreamCursor(t *testing.T) {
 		floor    uint64
 		replayed []streamFrame
 		live     []streamFrame
+		late     []streamFrame // live events after the overlap period
 		want     []streamFrame
 	}{
 		{
@@ -81,11 +83,32 @@ func TestStreamCursor(t *testing.T) {
 			want:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}, {100, "100a", "y"}},
 		},
 		{
-			name:     "chain leaves a branch for empty momentums and returns",
+			name:     "a second announcement is not overlap",
 			floor:    100,
 			replayed: []streamFrame{{100, "100a", "x"}},
 			live:     []streamFrame{{100, "100a", "x"}, {100, "100a", "x"}},
 			want:     []streamFrame{{100, "100a", "x"}},
+		},
+		{
+			// x was announced before the client subscribed, so its first
+			// event is the one after the return.
+			name:     "chain leaves a branch for empty momentums and returns",
+			floor:    100,
+			replayed: []streamFrame{{100, "100a", "x"}},
+			late:     []streamFrame{{100, "100a", "x"}},
+			want:     []streamFrame{{100, "100a", "x"}},
+		},
+		{
+			name:  "chain returns to a momentum below the starting height",
+			floor: 100,
+			late:  []streamFrame{{99, "99a", "x"}},
+			want:  []streamFrame{{99, "99a", "x"}},
+		},
+		{
+			name:  "starting height is still in the future after the overlap period",
+			floor: 103,
+			late:  []streamFrame{momentumFrame(101, "101a"), momentumFrame(102, "102a"), momentumFrame(103, "103a")},
+			want:  []streamFrame{momentumFrame(103, "103a")},
 		},
 		{
 			name: "same momentums indexed again after a repair",
@@ -108,12 +131,18 @@ func TestStreamCursor(t *testing.T) {
 			for _, f := range tt.replayed {
 				c.markReplayed(f.height, f.momentum, f.block)
 			}
+			c.replayDone()
 			var got []streamFrame
-			for _, f := range tt.live {
-				if c.accept(f.height, f.momentum, f.block) {
-					got = append(got, f)
+			send := func(frames []streamFrame) {
+				for _, f := range frames {
+					if c.accept(f.height, f.momentum, f.block) {
+						got = append(got, f)
+					}
 				}
 			}
+			send(tt.live)
+			c.overlapEnds = time.Now()
+			send(tt.late)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("sent %v, want %v", got, tt.want)
 			}

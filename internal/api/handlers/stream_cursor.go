@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"time"
 
 	"github.com/0x3639/nom-indexer-go/internal/models"
 )
@@ -13,19 +14,30 @@ import (
 // has above.
 const streamReorgWindow = 60
 
+// streamOverlap is how long after the replay an event may still announce
+// something the replay covered. Events arrive within milliseconds of their
+// commit, so a match after that is a momentum the chain left and returned to,
+// or one that a repair indexed again. If an overlapping event does arrive
+// later, the client gets the frame twice, which does no harm.
+const streamOverlap = 5 * time.Second
+
 // streamCursor decides which live events a client still needs.
 //
 // The hub subscription opens before the replay scan, so the two overlap and
-// the overlap must not be sent twice. That is all the cursor suppresses: it
-// forgets the replay at the first live event it lets through. From then on
+// the overlap must not be sent twice. That is all the cursor suppresses, until
+// streamOverlap has passed or the first new event got through. From then on
 // every event is news, even one for a momentum the client was sent before,
-// because the indexer only announces a momentum again after removing it.
+// because the indexer only announces a momentum again after removing it. The
+// transaction stream needs the time limit: it gets no event for a replacement
+// without (matching) blocks.
 type streamCursor struct {
 	// floor is the height the client asked to start from.
 	floor uint64
 	// top is the height of the last frame sent.
 	top  uint64
 	live bool
+	// overlapEnds is when live events stop being taken for the replay's.
+	overlapEnds time.Time
 	// replayed holds the frames sent by the replay, per height.
 	replayed map[uint64]map[string]struct{}
 	// below holds the hashes of the momentums just below the floor. The client
@@ -58,17 +70,24 @@ func (c *streamCursor) markReplayed(height uint64, momentumHash, block string) {
 	c.replayed[height][momentumHash+block] = struct{}{}
 }
 
+// replayDone starts the overlap period. Call it when the replay has been sent.
+func (c *streamCursor) replayDone() {
+	c.overlapEnds = time.Now().Add(streamOverlap)
+}
+
 // accept reports whether to send a live event, and records it as sent if so.
 func (c *streamCursor) accept(height uint64, momentumHash, block string) bool {
 	if height+streamReorgWindow <= c.top {
 		return false
 	}
 	if !c.live {
+		overlap := time.Now().Before(c.overlapEnds)
 		if height < c.floor {
-			if held, known := c.below[height]; !known || held == momentumHash {
+			held, known := c.below[height]
+			if !known || (overlap && held == momentumHash) {
 				return false
 			}
-		} else if _, sent := c.replayed[height][momentumHash+block]; sent {
+		} else if _, sent := c.replayed[height][momentumHash+block]; overlap && sent {
 			// The replay covers one announcement. A second one is news.
 			delete(c.replayed[height], momentumHash+block)
 			return false

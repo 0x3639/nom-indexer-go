@@ -190,6 +190,7 @@ func runTxLive(
 	addressFilter string,
 	cursor *streamCursor,
 ) {
+	cursor.replayDone()
 	pingTicker := time.NewTicker(streamPingInterval)
 	defer pingTicker.Stop()
 

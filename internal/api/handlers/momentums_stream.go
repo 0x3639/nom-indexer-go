@@ -227,6 +227,7 @@ func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo,
 // client goes away. cursor suppresses momentums the replay already sent,
 // while letting through heights re-announced after a reorganization.
 func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*dto.Momentum], cursor *streamCursor) {
+	cursor.replayDone()
 	pingTicker := time.NewTicker(streamPingInterval)
 	defer pingTicker.Stop()
 
