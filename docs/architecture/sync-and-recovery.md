@@ -155,7 +155,8 @@ tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
 that cannot be repaired are logged, and the backfill then returns an error.
 
 If there is anything to repair, the backfill holds the momentum lock for its
-whole run, so a running indexer waits. It first rolls back the momentums in the
+whole run, on a connection of its own besides the pool, so a running indexer
+waits. It first rolls back the momentums in the
 undo log, whose row copies predate the repair. The catch-up indexes them again.
 See
 [`docs/operations/backfill.md`](../operations/backfill.md).

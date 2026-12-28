@@ -1416,7 +1416,7 @@ The batch runs each queued write against the open transaction. If any
 op returns an error, the entire transaction rolls back — no partial
 writes. The sync loop retries on error.
 
-During the catch-up, the batch starts with `lock_momentum_tip(height - 1)`. It
+During the catch-up, the batch starts with `lock_momentum_tip(height - 1, previousHash)`. It
 waits for other processes that write momentums, and fails if the stored tip is no
 longer the previous momentum.
 
@@ -1778,7 +1778,8 @@ tx_count`). An incomplete momentum only gets the blocks it is missing. Heights
 that cannot be repaired are logged, and the backfill then returns an error.
 
 If there is anything to repair, the backfill holds the momentum lock for its
-whole run, so a running indexer waits. It first rolls back the momentums in the
+whole run, on a connection of its own besides the pool, so a running indexer
+waits. It first rolls back the momentums in the
 undo log, whose row copies predate the repair. The catch-up indexes them again.
 See
 [`docs/operations/backfill.md`](../operations/backfill.md).
@@ -4270,19 +4271,29 @@ case SentinelAddress: return RewardTypeSentinel
 case StakeAddress:    return RewardTypeStake
 case LiquidityAddress:return RewardTypeLiquidity
 case PillarAddress:
-    if i.repos.Pillar.IsWithdrawAddress(receiverAddress) {
+    if i.repos.Pillar.IsWithdrawAddress(receiverAddress, height) {
         return RewardTypePillar
     }
     return RewardTypeDelegation
 }
 ```
 
-The pillar/delegation split uses `IsWithdrawAddress`, which checks both
-current [`pillars.withdraw_address`](../schema/pillars.md) and historical
-[`pillar_updates.withdraw_address`](../schema/pillar_updates.md). If the
-receiver matches either set, the reward is classified as
-`RewardTypePillar`; otherwise a reward from `PillarAddress` falls through
-to `RewardTypeDelegation`.
+The pillar/delegation split uses `IsWithdrawAddress`. A reward is a
+`RewardTypePillar` if the receiver was a pillar's withdraw address before that
+momentum, and a `RewardTypeDelegation` otherwise. The history is in
+[`pillar_updates.withdraw_address`](../schema/pillar_updates.md).
+
+Pillars that exist since genesis have no `pillar_updates` row for their original
+address. For them the current
+[`pillars.withdraw_address`](../schema/pillars.md) counts, unless an update set it.
+Two cases are therefore wrong:
+
+- If a genesis pillar changed its withdraw address, its rewards to the original
+  address are stored as delegation rewards. The original address is not on chain.
+- During an initial sync, `pillars` already has the node's current state. A
+  delegation reward to an address that becomes a withdraw address later in the
+  chain is stored as a pillar reward. Running
+  [`scripts/backfill-rewards`](#rebuilding) after the sync corrects it.
 
 ## Aggregation
 
@@ -4314,7 +4325,8 @@ runs it. Stop the indexer first.
 It first rolls back the momentums still in the
 [undo log](../schema/momentum_undo.md), so that a later reorganization cannot
 bring back the old rows. The indexer indexes them again. It refuses to run if a
-contract send has no `descendant_of`, because the walk above would miss rewards.
+momentum or a block is missing, or if a contract send has no `descendant_of`,
+because the walk above could miss rewards.
 
 Run it once on any database written before migration 017. Earlier releases
 looked for direct sends from the reward contracts, so they missed the minted
@@ -5372,7 +5384,7 @@ and the new branch was indexed on top of them.
 The triggers do nothing unless the indexer turns them on for a transaction,
 which it does only for momentums near the node's frontier.
 
-Two more functions keep other writers safe: `lock_momentum_tip(expected_tip)`
+Two more functions keep other writers safe: `lock_momentum_tip(expected_height, expected_hash)`
 lets one process at a time write momentums, and `rollback_journaled_momentums()`
 is the first step of every repair.
 
@@ -5582,8 +5594,8 @@ Stop the indexer before running either of the first two. They need migration 019
 so start the upgraded indexer once before that. Both also roll back the momentums
 in the undo log; the indexer indexes them again when you start it.
 
-`backfill-rewards` refuses to run while `account_blocks` has gaps that would hide
-rewards. Fill the gaps first.
+`backfill-rewards` refuses to run while momentums or blocks are missing, because
+it could miss rewards. Fill the gaps first.
 
 Each script reads the same env vars as the indexer
 (`DATABASE_PASSWORD`, etc.); see the script's source for any
@@ -6549,8 +6561,8 @@ docker compose start indexer
 
 The script replaces both tables in one transaction. Running it again is safe. It
 also removes the last 60 or so momentums, which the indexer indexes again after
-the start. If it reports contract sends without a parent block, fill the gaps
-first (playbook 3).
+the start. If it reports missing or incomplete momentums, fill the gaps first
+(playbook 3).
 
 ## 5. Vote counts wrong
 
@@ -9570,9 +9582,10 @@ for how it is used.
   the log does not cover the whole range.
 - `rollback_journaled_momentums()` rolls back every momentum the log covers.
   Repairs call it first (see [Gotchas](#gotchas)).
-- `lock_momentum_tip(expected_tip)` makes the transactions that write momentums
-  wait for each other. It raises `NM001` if the stored tip has changed. The
-  rollback functions and `Indexer.Backfill` take the same advisory lock.
+- `lock_momentum_tip(expected_height, expected_hash)` makes the transactions that
+  write momentums wait for each other. It raises `NM001` if the stored tip is a
+  different momentum. The rollback functions and `Indexer.Backfill` take the same
+  advisory lock.
 
 ## Read patterns
 
@@ -16646,9 +16659,15 @@ is passed.
   scripted chain: reorganizations, backfills and reward chains —
   [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go).
 
-Each integration test calls `newTestDB(t)` which truncates every table
-before returning the shared pool. Migrations run once per process via
-`TestMain`.
+Every package has its own setup, because Go test helpers are not shared between
+packages:
+
+| Package | Helper | Resets |
+|---|---|---|
+| `internal/repository` | `newTestDB` | Every table. Migrations run once, in `TestMain`. |
+| `internal/indexer` | `newTestPool`, or `newSyncIndexer` with a fake node | The tables the indexer journals, plus `momentum_undo` and `indexer_sync_status`. Migrations run once, in `TestMain`. |
+| `internal/database` | none | Nothing; it tests the migrations themselves. |
+| `scripts/repair-votes` | `newVotesDB` | Only the tables the script uses. It opens its own pool and runs the migrations. |
 
 ## What's *not* tested today
 

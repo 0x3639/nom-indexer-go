@@ -68,6 +68,27 @@ func (r *MomentumRepository) RollbackTo(ctx context.Context, height uint64, then
 	return removed, err
 }
 
+// incompleteHeights selects every height up to the stored tip whose momentum, or
+// some of whose account blocks, are not stored.
+const incompleteHeights = `
+	SELECT e.height
+	FROM generate_series(1::bigint, (SELECT MAX(height) FROM momentums)) AS e(height)
+	LEFT JOIN momentums m ON m.height = e.height
+	LEFT JOIN (
+		SELECT momentum_height, COUNT(*) AS stored
+		FROM account_blocks GROUP BY momentum_height
+	) ab ON ab.momentum_height = m.height
+	WHERE m.height IS NULL OR m.tx_count > COALESCE(ab.stored, 0)`
+
+// IncompleteHeights returns the heights a backfill has to repair, in order.
+func (r *MomentumRepository) IncompleteHeights(ctx context.Context) ([]uint64, error) {
+	rows, err := r.pool.Query(ctx, incompleteHeights+` ORDER BY e.height`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uint64])
+}
+
 // NodeStateAbove returns the addresses whose balances, and the tokens whose
 // state, the momentums above height copied from the node.
 func (r *MomentumRepository) NodeStateAbove(ctx context.Context, height uint64) (addresses, tokens []string, err error) {

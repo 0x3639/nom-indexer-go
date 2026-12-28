@@ -88,8 +88,8 @@ Stop the indexer before running either of the first two. They need migration 019
 so start the upgraded indexer once before that. Both also roll back the momentums
 in the undo log; the indexer indexes them again when you start it.
 
-`backfill-rewards` refuses to run while `account_blocks` has gaps that would hide
-rewards. Fill the gaps first.
+`backfill-rewards` refuses to run while momentums or blocks are missing, because
+it could miss rewards. Fill the gaps first.
 
 Each script reads the same env vars as the indexer
 (`DATABASE_PASSWORD`, etc.); see the script's source for any

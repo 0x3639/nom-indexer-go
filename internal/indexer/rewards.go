@@ -73,7 +73,7 @@ func (i *Indexer) indexReceivedReward(ctx context.Context, batch *pgx.Batch, blo
 	rt := &models.RewardTransaction{
 		Hash:              block.Hash.String(),
 		Address:           receiverAddress,
-		RewardType:        i.classifyReward(ctx, sourceAddress, receiverAddress),
+		RewardType:        i.classifyReward(ctx, sourceAddress, receiverAddress, m.Height),
 		MomentumTimestamp: int64(m.TimestampUnix),
 		MomentumHeight:    int64(m.Height),
 		AccountHeight:     int64(block.Height),
@@ -97,7 +97,7 @@ func (i *Indexer) indexReceivedReward(ctx context.Context, batch *pgx.Batch, blo
 // withdraw address) vs RewardTypeDelegation (delegator share). Other sources
 // route directly to their type. Errors fall back to "Pillar" so we don't lose
 // the row entirely when the lookup fails.
-func (i *Indexer) classifyReward(ctx context.Context, sourceAddress, receiverAddress string) models.RewardType {
+func (i *Indexer) classifyReward(ctx context.Context, sourceAddress, receiverAddress string, height uint64) models.RewardType {
 	switch sourceAddress {
 	case models.SentinelAddress:
 		return models.RewardTypeSentinel
@@ -106,7 +106,7 @@ func (i *Indexer) classifyReward(ctx context.Context, sourceAddress, receiverAdd
 	case models.LiquidityAddress:
 		return models.RewardTypeLiquidity
 	case models.PillarAddress:
-		isPillar, err := i.repos.Pillar.IsWithdrawAddress(ctx, receiverAddress)
+		isPillar, err := i.repos.Pillar.IsWithdrawAddress(ctx, receiverAddress, height)
 		if err != nil {
 			i.logger.Warn("classifyReward: IsWithdrawAddress failed, defaulting to Pillar",
 				zap.String("receiver", receiverAddress),

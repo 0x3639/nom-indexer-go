@@ -1380,52 +1380,10 @@ func (i *Indexer) UpdateCachedDataPublic(ctx context.Context) error {
 func (i *Indexer) Backfill(ctx context.Context) error {
 	i.logger.Info("starting backfill check")
 
-	// Find missing momentum heights OR momentums with missing account blocks
-	query := `
-		WITH expected AS (
-			SELECT generate_series(1::bigint, (SELECT MAX(height) FROM momentums)) as height
-		),
-		missing_momentums AS (
-			SELECT e.height
-			FROM expected e
-			LEFT JOIN momentums m ON e.height = m.height
-			WHERE m.height IS NULL
-		),
-		incomplete_momentums AS (
-			SELECT m.height
-			FROM momentums m
-			LEFT JOIN (
-				SELECT momentum_height, COUNT(*) as actual_txs
-				FROM account_blocks
-				GROUP BY momentum_height
-			) ab ON m.height = ab.momentum_height
-			WHERE m.tx_count > 0 AND COALESCE(ab.actual_txs, 0) < m.tx_count
-		)
-		SELECT height FROM missing_momentums
-		UNION
-		SELECT height FROM incomplete_momentums
-		ORDER BY height
-	`
-
-	rows, err := i.pool.Query(ctx, query)
+	missingHeights, err := i.repos.Momentum.IncompleteHeights(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to query missing momentums: %w", err)
 	}
-	defer rows.Close()
-
-	var missingHeights []uint64
-	for rows.Next() {
-		var height uint64
-		if err := rows.Scan(&height); err != nil {
-			return fmt.Errorf("failed to scan height: %w", err)
-		}
-		missingHeights = append(missingHeights, height)
-	}
-
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("error iterating rows: %w", err)
-	}
-
 	if len(missingHeights) == 0 {
 		i.logger.Info("backfill: no missing or incomplete momentums found")
 		return nil
@@ -1433,9 +1391,9 @@ func (i *Indexer) Backfill(ctx context.Context) error {
 
 	i.logger.Info("backfill: found gaps to fill", zap.Int("count", len(missingHeights)))
 
-	tip, release, repairErr := i.beginRepair(ctx)
-	if repairErr != nil {
-		return fmt.Errorf("prepare backfill: %w", repairErr)
+	tip, release, err := i.beginRepair(ctx)
+	if err != nil {
+		return fmt.Errorf("prepare backfill: %w", err)
 	}
 	defer release()
 	for len(missingHeights) > 0 && missingHeights[len(missingHeights)-1] > tip {

@@ -141,7 +141,7 @@ func replayTransactions(
 	addressFilter string,
 	cursor *streamCursor,
 ) error {
-	if err := cursor.assumeBelowFloor(ctx, momentumRepo); err != nil {
+	if err := cursor.loadBelowFloor(ctx, momentumRepo); err != nil {
 		return err
 	}
 	latest, err := momentumRepo.GetLatest(ctx)
@@ -205,13 +205,12 @@ func runTxLive(
 			if addressFilter != "" && ab.Address != addressFilter && ab.ToAddress != addressFilter {
 				continue
 			}
-			if cursor.skip(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash) {
+			if !cursor.accept(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash) {
 				continue
 			}
 			if err := writeTxFrame(ctx, conn, ab); err != nil {
 				return
 			}
-			cursor.markLive(uint64(ab.MomentumHeight), ab.MomentumHash, ab.Hash)
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

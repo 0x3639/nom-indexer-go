@@ -70,7 +70,7 @@ func (i *Indexer) processMomentum(ctx context.Context, m *api.Momentum, opts pro
 
 	batch := &pgx.Batch{}
 	if opts.extendsTip {
-		batch.Queue(`SELECT lock_momentum_tip($1)`, int64(m.Height)-1)
+		batch.Queue(`SELECT lock_momentum_tip($1, $2)`, int64(m.Height)-1, m.PreviousHash.String())
 	}
 	if opts.journal {
 		queueUndoCapture(batch, m.Height)

@@ -27,16 +27,19 @@ $$ LANGUAGE plpgsql;
 
 -- Serializes the transactions that write momentum data, until the caller's
 -- transaction ends. Indexer.Backfill holds the same lock for its whole run.
--- Raises NM001 if the stored tip is not expected_tip once the lock is granted,
--- because another process rolled momentums back in the meantime.
-CREATE OR REPLACE FUNCTION lock_momentum_tip(expected_tip BIGINT) RETURNS void AS $$
+-- Raises NM001 if the stored tip is not the expected momentum once the lock is
+-- granted, because another process changed it in the meantime. An expected
+-- height of 0 means an empty table.
+CREATE OR REPLACE FUNCTION lock_momentum_tip(expected_height BIGINT, expected_hash TEXT) RETURNS void AS $$
 DECLARE
-    tip BIGINT;
+    tip_height BIGINT;
+    tip_hash   TEXT;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('nom_indexer.momentums'));
-    SELECT COALESCE(MAX(height), 0) INTO tip FROM momentums;
-    IF tip <> expected_tip THEN
-        RAISE EXCEPTION 'stored tip is momentum %, expected %', tip, expected_tip USING ERRCODE = 'NM001';
+    SELECT height, hash INTO tip_height, tip_hash FROM momentums ORDER BY height DESC LIMIT 1;
+    IF COALESCE(tip_height, 0) <> expected_height OR tip_hash <> expected_hash THEN
+        RAISE EXCEPTION 'stored tip is momentum % (%), expected % (%)',
+            tip_height, tip_hash, expected_height, expected_hash USING ERRCODE = 'NM001';
     END IF;
 END;
 $$ LANGUAGE plpgsql;

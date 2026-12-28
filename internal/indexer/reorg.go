@@ -47,19 +47,17 @@ func isTipMoved(err error) bool {
 // bring back. Catch-up indexes the removed momentums again. Returns the height
 // that is left.
 func (i *Indexer) beginRepair(ctx context.Context) (tip uint64, release func(), err error) {
-	conn, err := i.pool.Acquire(ctx)
+	// Not from the pool: the repair needs pool connections while this one is
+	// held, and the pool may have only one.
+	conn, err := pgx.ConnectConfig(ctx, i.pool.Config().ConnConfig)
 	if err != nil {
 		return 0, nil, err
 	}
 	release = func() {
-		// Must also run after ctx is canceled. If it fails the connection is
-		// closed, which releases the lock as well.
-		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		// Closing the session releases its lock. ctx may be canceled by now.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('nom_indexer.momentums'))`); unlockErr != nil {
-			_ = conn.Conn().Close(unlockCtx)
-		}
-		conn.Release()
+		_ = conn.Close(closeCtx)
 	}
 	// The same lock as in lock_momentum_tip, held by the session.
 	if _, err = conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('nom_indexer.momentums'))`); err != nil {

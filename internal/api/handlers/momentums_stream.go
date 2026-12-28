@@ -186,7 +186,7 @@ func streamToken(r *http.Request) (token, code string) {
 // 13M-row momentums table this turns a 5-second replay into a single
 // ~30 ms scan.
 func replay(ctx context.Context, conn *websocket.Conn, repo streamMomentumsRepo, fromHeight uint64, cursor *streamCursor) error {
-	if err := cursor.assumeBelowFloor(ctx, repo); err != nil {
+	if err := cursor.loadBelowFloor(ctx, repo); err != nil {
 		return err
 	}
 	latest, err := repo.GetLatest(ctx)
@@ -239,13 +239,12 @@ func runLive(ctx context.Context, conn *websocket.Conn, sub *stream.Subscriber[*
 				_ = conn.Close(4000, "slow_consumer: reconnect with from_height")
 				return
 			}
-			if cursor.skip(m.Height, m.Hash, m.Hash) {
+			if !cursor.accept(m.Height, m.Hash, m.Hash) {
 				continue
 			}
 			if err := writeFrame(ctx, conn, m); err != nil {
 				return
 			}
-			cursor.markLive(m.Height, m.Hash, m.Hash)
 
 		case <-pingTicker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, streamWriteTimeout)

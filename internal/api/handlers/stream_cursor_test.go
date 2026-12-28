@@ -73,23 +73,36 @@ func TestStreamCursor(t *testing.T) {
 			want:     []streamFrame{{100, "100a", "y"}},
 		},
 		{
-			name:     "block moves to another momentum and back",
+			// 100b has no blocks, so nothing tells this stream about it.
+			name:     "one block moves to another momentum and back",
+			floor:    100,
+			replayed: []streamFrame{{100, "100a", "x"}, {100, "100a", "y"}},
+			live:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}, {100, "100a", "y"}},
+			want:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}, {100, "100a", "y"}},
+		},
+		{
+			name:     "chain leaves a branch for empty momentums and returns",
 			floor:    100,
 			replayed: []streamFrame{{100, "100a", "x"}},
-			live:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}},
-			want:     []streamFrame{{101, "101b", "x"}, {100, "100a", "x"}},
+			live:     []streamFrame{{100, "100a", "x"}, {100, "100a", "x"}},
+			want:     []streamFrame{{100, "100a", "x"}},
+		},
+		{
+			name: "same momentums indexed again after a repair",
+			live: []streamFrame{momentumFrame(100, "100a"), momentumFrame(101, "101a"), momentumFrame(100, "100a"), momentumFrame(101, "101a")},
+			want: []streamFrame{momentumFrame(100, "100a"), momentumFrame(101, "101a"), momentumFrame(100, "100a"), momentumFrame(101, "101a")},
 		},
 		{
 			name:  "old heights repaired by a backfill",
 			floor: 0,
-			live:  []streamFrame{momentumFrame(500, "500a"), momentumFrame(20, "20a")},
-			want:  []streamFrame{momentumFrame(500, "500a")},
+			live:  []streamFrame{momentumFrame(500, "500a"), momentumFrame(20, "20a"), momentumFrame(440, "440a"), momentumFrame(441, "441b")},
+			want:  []streamFrame{momentumFrame(500, "500a"), momentumFrame(441, "441b")},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newStreamCursor(tt.floor)
-			if err := c.assumeBelowFloor(context.Background(), stored); err != nil {
+			if err := c.loadBelowFloor(context.Background(), stored); err != nil {
 				t.Fatal(err)
 			}
 			for _, f := range tt.replayed {
@@ -97,8 +110,7 @@ func TestStreamCursor(t *testing.T) {
 			}
 			var got []streamFrame
 			for _, f := range tt.live {
-				if !c.skip(f.height, f.momentum, f.block) {
-					c.markLive(f.height, f.momentum, f.block)
+				if c.accept(f.height, f.momentum, f.block) {
 					got = append(got, f)
 				}
 			}

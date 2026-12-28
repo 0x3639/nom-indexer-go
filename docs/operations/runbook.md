@@ -88,8 +88,8 @@ docker compose start indexer
 
 The script replaces both tables in one transaction. Running it again is safe. It
 also removes the last 60 or so momentums, which the indexer indexes again after
-the start. If it reports contract sends without a parent block, fill the gaps
-first (playbook 3).
+the start. If it reports missing or incomplete momentums, fill the gaps first
+(playbook 3).
 
 ## 5. Vote counts wrong
 

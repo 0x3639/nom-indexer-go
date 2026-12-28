@@ -52,19 +52,29 @@ case SentinelAddress: return RewardTypeSentinel
 case StakeAddress:    return RewardTypeStake
 case LiquidityAddress:return RewardTypeLiquidity
 case PillarAddress:
-    if i.repos.Pillar.IsWithdrawAddress(receiverAddress) {
+    if i.repos.Pillar.IsWithdrawAddress(receiverAddress, height) {
         return RewardTypePillar
     }
     return RewardTypeDelegation
 }
 ```
 
-The pillar/delegation split uses `IsWithdrawAddress`, which checks both
-current [`pillars.withdraw_address`](../schema/pillars.md) and historical
-[`pillar_updates.withdraw_address`](../schema/pillar_updates.md). If the
-receiver matches either set, the reward is classified as
-`RewardTypePillar`; otherwise a reward from `PillarAddress` falls through
-to `RewardTypeDelegation`.
+The pillar/delegation split uses `IsWithdrawAddress`. A reward is a
+`RewardTypePillar` if the receiver was a pillar's withdraw address before that
+momentum, and a `RewardTypeDelegation` otherwise. The history is in
+[`pillar_updates.withdraw_address`](../schema/pillar_updates.md).
+
+Pillars that exist since genesis have no `pillar_updates` row for their original
+address. For them the current
+[`pillars.withdraw_address`](../schema/pillars.md) counts, unless an update set it.
+Two cases are therefore wrong:
+
+- If a genesis pillar changed its withdraw address, its rewards to the original
+  address are stored as delegation rewards. The original address is not on chain.
+- During an initial sync, `pillars` already has the node's current state. A
+  delegation reward to an address that becomes a withdraw address later in the
+  chain is stored as a pillar reward. Running
+  [`scripts/backfill-rewards`](#rebuilding) after the sync corrects it.
 
 ## Aggregation
 
@@ -96,7 +106,8 @@ runs it. Stop the indexer first.
 It first rolls back the momentums still in the
 [undo log](../schema/momentum_undo.md), so that a later reorganization cannot
 bring back the old rows. The indexer indexes them again. It refuses to run if a
-contract send has no `descendant_of`, because the walk above would miss rewards.
+momentum or a block is missing, or if a contract send has no `descendant_of`,
+because the walk above could miss rewards.
 
 Run it once on any database written before migration 017. Earlier releases
 looked for direct sends from the reward contracts, so they missed the minted

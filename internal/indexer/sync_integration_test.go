@@ -20,6 +20,7 @@ import (
 	"github.com/0x3639/znn-sdk-go/embedded"
 	"github.com/0x3639/znn-sdk-go/rpc_client"
 	"github.com/0x3639/znn-sdk-go/utils"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/rpc/api"
@@ -707,6 +708,27 @@ func TestIntegration_Backfill_RestoresAnyLostBlock(t *testing.T) {
 	}
 }
 
+func TestIntegration_Backfill_NeedsOnlyOnePoolConnection(t *testing.T) {
+	c := baseChain(t)
+	addBranchActivity(t, c, 100)
+	idx, node := newSyncIndexer(t, c)
+	indexWithout(t, idx, node, c, 4, c.momentums[3].Content[0].Hash)
+	forgetUndo(t, 4)
+
+	cfg := testPool.Config()
+	cfg.MinConns, cfg.MaxConns = 0, 1
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := NewIndexer(idx.client(), pool, zap.NewNop()).Backfill(ctx); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+}
+
 func TestIntegration_Backfill_LeavesCompleteMomentumsAlone(t *testing.T) {
 	c := baseChain(t)
 	addBranchActivity(t, c, 100)
@@ -766,22 +788,32 @@ func TestIntegration_Reorg_KeepsEarlierRepairs(t *testing.T) {
 	}
 }
 
-// Without the link from a payout to its cause the reward would go unnoticed.
+// Without every block between a claim and its payout, and the links between
+// them, the reward would go unnoticed.
 func TestIntegration_RebuildRefusesIncompleteBlocks(t *testing.T) {
-	c := newScriptedChain()
-	c.momentum()
-	addRewardActivity(t, c, 250)
-	idx, _ := newSyncIndexer(t, c)
-	mustCatchUp(t, idx, 5)
-	forgetUndo(t, 5)
-	if _, err := testPool.Exec(context.Background(), `UPDATE account_blocks SET descendant_of = '' WHERE method = 'Mint'`); err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct{ name, damage, wantErr string }{
+		{"lost momentum with the claim", `WITH m AS (DELETE FROM momentums WHERE height = 2)
+			DELETE FROM account_blocks WHERE momentum_height = 2`, "1 momentums are missing or incomplete"},
+		{"lost claim", `DELETE FROM account_blocks WHERE method = 'CollectReward'`, "1 momentums are missing or incomplete"},
+		{"lost link", `UPDATE account_blocks SET descendant_of = '' WHERE method = 'Mint'`, "1 contract sends have no parent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newScriptedChain()
+			c.momentum()
+			addRewardActivity(t, c, 250)
+			idx, _ := newSyncIndexer(t, c)
+			mustCatchUp(t, idx, 5)
+			forgetUndo(t, 5)
+			if _, err := testPool.Exec(context.Background(), tt.damage); err != nil {
+				t.Fatal(err)
+			}
+			before := dumpTables(t)
+			if _, err := idx.repos.Reward.Rebuild(context.Background()); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Rebuild error = %v, want %q", err, tt.wantErr)
+			}
+			diffTables(t, dumpTables(t), before)
+		})
 	}
-	before := dumpTables(t)
-	if _, err := idx.repos.Reward.Rebuild(context.Background()); err == nil || !strings.Contains(err.Error(), "1 contract sends have no parent") {
-		t.Fatalf("Rebuild error = %v, want refusal", err)
-	}
-	diffTables(t, dumpTables(t), before)
 }
 
 // Balances and token supplies come from the node's frontier. An indexer that is
@@ -830,16 +862,23 @@ func TestIntegration_CatchUp_NoticesThatTheTipMoved(t *testing.T) {
 	mustCatchUp(t, idx, 5)
 	want := dumpTables(t)
 
-	idx, node := newSyncIndexer(t, c)
-	var once sync.Once
-	node.onCall = func(method string) {
-		// Called for the first block of momentum 4, when the tip is known to be 3.
-		if method == "ledger.getAccountBlockByHash" && queryInt(t, `SELECT COUNT(*) FROM momentums`) == 3 {
-			once.Do(func() { queryInt(t, `SELECT rollback_momentums(2)`) })
-		}
+	for _, tt := range []struct{ name, change string }{
+		{"rolled back", `SELECT rollback_momentums(2)`},
+		{"replaced at the same height", `UPDATE momentums SET hash = 'other' WHERE height = 3 RETURNING 1`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			idx, node := newSyncIndexer(t, c)
+			var once sync.Once
+			node.onCall = func(method string) {
+				// Called for the first block of momentum 4, when the tip is known to be 3.
+				if method == "ledger.getAccountBlockByHash" && queryInt(t, `SELECT COUNT(*) FROM momentums`) == 3 {
+					once.Do(func() { queryInt(t, tt.change) })
+				}
+			}
+			mustCatchUp(t, idx, 5)
+			diffTables(t, dumpTables(t), want)
+		})
 	}
-	mustCatchUp(t, idx, 5)
-	diffTables(t, dumpTables(t), want)
 }
 
 func TestIntegration_CatchUp_WaitsForARepair(t *testing.T) {

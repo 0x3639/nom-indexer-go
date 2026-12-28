@@ -69,7 +69,8 @@ func (r *RewardRepository) InsertRewardTransactionBatch(batch *pgx.Batch, rt *mo
 // transactions written.
 //
 // It first rolls back the momentums still in the undo log; the indexer indexes
-// them again. It refuses to run if account_blocks lacks the links it follows.
+// them again. It refuses to run if account_blocks lacks blocks or links that a
+// reward may depend on.
 func (r *RewardRepository) Rebuild(ctx context.Context) (int64, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -80,6 +81,14 @@ func (r *RewardRepository) Rebuild(ctx context.Context) (int64, error) {
 	if _, err = tx.Exec(ctx, `SELECT rollback_journaled_momentums()`); err != nil {
 		return 0, fmt.Errorf("roll back recent momentums: %w", err)
 	}
+	var incomplete int64
+	if err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM (`+incompleteHeights+`) t`).Scan(&incomplete); err != nil {
+		return 0, fmt.Errorf("check for gaps: %w", err)
+	}
+	if incomplete > 0 {
+		return 0, fmt.Errorf("%d momentums are missing or incomplete, so rewards could be missed: "+
+			"fill the gaps with cmd/backfill first, or reindex", incomplete)
+	}
 	// Every contract send descends from a contract receive.
 	var unlinked int64
 	if err = tx.QueryRow(ctx, `
@@ -88,8 +97,8 @@ func (r *RewardRepository) Rebuild(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("check block links: %w", err)
 	}
 	if unlinked > 0 {
-		return 0, fmt.Errorf("%d contract sends have no parent block, so rewards would be missed: "+
-			"fill the gaps with cmd/backfill first, or reindex", unlinked)
+		return 0, fmt.Errorf("%d contract sends have no parent block, so rewards could be missed: "+
+			"reindex the database", unlinked)
 	}
 
 	if _, err = tx.Exec(ctx, `TRUNCATE reward_transactions, cumulative_rewards`); err != nil {
@@ -100,11 +109,8 @@ func (r *RewardRepository) Rebuild(ctx context.Context) (int64, error) {
 			momentum_height, account_height, amount, token_standard, source_address)
 		SELECT receive.hash, receive.address,
 			CASE mint.address
-				WHEN $1 THEN CASE WHEN EXISTS (
-					SELECT 1 FROM pillars p WHERE p.withdraw_address = receive.address
-					UNION ALL
-					SELECT 1 FROM pillar_updates u WHERE u.withdraw_address = receive.address
-				) THEN $6::int ELSE $7::int END
+				WHEN $1 THEN CASE WHEN `+isWithdrawAddress("receive.address", "receive.momentum_height")+`
+					THEN $6::int ELSE $7::int END
 				WHEN $2 THEN $8::int
 				WHEN $3 THEN $9::int
 				WHEN $4 THEN $10::int

@@ -51,8 +51,9 @@ func (f *fakeTxRepo) ListByMomentumHeightRange(
 }
 
 type fakeTxMomentumRepo struct {
-	latest *models.Momentum
-	err    error
+	latest   *models.Momentum
+	err      error // of GetLatest
+	rangeErr error // of ListByHeightRange
 }
 
 func (f *fakeTxMomentumRepo) GetLatest(_ context.Context) (*models.Momentum, error) {
@@ -66,7 +67,7 @@ func (f *fakeTxMomentumRepo) GetLatest(_ context.Context) (*models.Momentum, err
 }
 
 func (f *fakeTxMomentumRepo) ListByHeightRange(context.Context, uint64, uint64, int) ([]*models.Momentum, error) {
-	return nil, f.err
+	return nil, f.rangeErr
 }
 
 func newTxStreamHarness(

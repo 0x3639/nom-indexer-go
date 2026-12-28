@@ -406,41 +406,46 @@ func TestIntegration_Pillar_IsWithdrawAddress(t *testing.T) {
 	pr := NewPillarRepository(pool)
 	pur := NewPillarUpdateRepository(pool)
 
-	// Current pillar's withdraw address.
+	// A genesis pillar: no update ever set its address.
 	if err := pr.Upsert(ctx, &models.Pillar{
-		OwnerAddress:    "z1qowner",
-		ProducerAddress: "z1qproducer",
-		WithdrawAddress: "z1qcurrent",
-		Name:            "p1",
+		OwnerAddress: "z1qgenesisowner", ProducerAddress: "z1qp0", WithdrawAddress: "z1qgenesis", Name: "p0",
 	}); err != nil {
 		t.Fatalf("upsert pillar: %v", err)
 	}
-	// Historical withdraw address from a pillar_update.
-	if err := pur.Insert(ctx, &models.PillarUpdate{
-		Name:            "p1",
-		OwnerAddress:    "z1qowner",
-		ProducerAddress: "z1qproducer",
-		WithdrawAddress: "z1qhistoric",
-		MomentumHeight:  1,
-		MomentumHash:    "h",
+	// A pillar registered at height 10 that changed its address at height 20.
+	if err := pr.Upsert(ctx, &models.Pillar{
+		OwnerAddress: "z1qowner", ProducerAddress: "z1qp1", WithdrawAddress: "z1qcurrent", Name: "p1",
 	}); err != nil {
-		t.Fatalf("insert pillar_update: %v", err)
+		t.Fatalf("upsert pillar: %v", err)
+	}
+	for height, address := range map[int64]string{10: "z1qhistoric", 20: "z1qcurrent"} {
+		if err := pur.Insert(ctx, &models.PillarUpdate{
+			Name: "p1", OwnerAddress: "z1qowner", ProducerAddress: "z1qp1", WithdrawAddress: address,
+			MomentumHeight: height, MomentumHash: "h",
+		}); err != nil {
+			t.Fatalf("insert pillar_update: %v", err)
+		}
 	}
 
 	for _, tc := range []struct {
-		addr string
-		want bool
+		addr   string
+		height uint64
+		want   bool
 	}{
-		{"z1qcurrent", true},
-		{"z1qhistoric", true},
-		{"z1qunrelated", false},
+		{"z1qgenesis", 2, true},
+		{"z1qhistoric", 10, false},
+		{"z1qhistoric", 11, true},
+		{"z1qhistoric", 30, true},
+		{"z1qcurrent", 15, false},
+		{"z1qcurrent", 21, true},
+		{"z1qunrelated", 30, false},
 	} {
-		got, err := pr.IsWithdrawAddress(ctx, tc.addr)
+		got, err := pr.IsWithdrawAddress(ctx, tc.addr, tc.height)
 		if err != nil {
-			t.Fatalf("IsWithdrawAddress(%q): %v", tc.addr, err)
+			t.Fatalf("IsWithdrawAddress(%q, %d): %v", tc.addr, tc.height, err)
 		}
 		if got != tc.want {
-			t.Errorf("IsWithdrawAddress(%q) = %v, want %v", tc.addr, got, tc.want)
+			t.Errorf("IsWithdrawAddress(%q, %d) = %v, want %v", tc.addr, tc.height, got, tc.want)
 		}
 	}
 }

@@ -142,7 +142,7 @@ The batch runs each queued write against the open transaction. If any
 op returns an error, the entire transaction rolls back — no partial
 writes. The sync loop retries on error.
 
-During the catch-up, the batch starts with `lock_momentum_tip(height - 1)`. It
+During the catch-up, the batch starts with `lock_momentum_tip(height - 1, previousHash)`. It
 waits for other processes that write momentums, and fails if the stored tip is no
 longer the previous momentum.
 

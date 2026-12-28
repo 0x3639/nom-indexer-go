@@ -46,9 +46,10 @@ for how it is used.
   the log does not cover the whole range.
 - `rollback_journaled_momentums()` rolls back every momentum the log covers.
   Repairs call it first (see [Gotchas](#gotchas)).
-- `lock_momentum_tip(expected_tip)` makes the transactions that write momentums
-  wait for each other. It raises `NM001` if the stored tip has changed. The
-  rollback functions and `Indexer.Backfill` take the same advisory lock.
+- `lock_momentum_tip(expected_height, expected_hash)` makes the transactions that
+  write momentums wait for each other. It raises `NM001` if the stored tip is a
+  different momentum. The rollback functions and `Indexer.Backfill` take the same
+  advisory lock.
 
 ## Read patterns
 

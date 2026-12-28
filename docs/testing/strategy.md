@@ -51,9 +51,15 @@ is passed.
   scripted chain: reorganizations, backfills and reward chains —
   [`internal/indexer/sync_integration_test.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/sync_integration_test.go).
 
-Each integration test calls `newTestDB(t)` which truncates every table
-before returning the shared pool. Migrations run once per process via
-`TestMain`.
+Every package has its own setup, because Go test helpers are not shared between
+packages:
+
+| Package | Helper | Resets |
+|---|---|---|
+| `internal/repository` | `newTestDB` | Every table. Migrations run once, in `TestMain`. |
+| `internal/indexer` | `newTestPool`, or `newSyncIndexer` with a fake node | The tables the indexer journals, plus `momentum_undo` and `indexer_sync_status`. Migrations run once, in `TestMain`. |
+| `internal/database` | none | Nothing; it tests the migrations themselves. |
+| `scripts/repair-votes` | `newVotesDB` | Only the tables the script uses. It opens its own pool and runs the migrations. |
 
 ## What's *not* tested today
 

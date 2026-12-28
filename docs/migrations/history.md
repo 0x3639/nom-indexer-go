@@ -176,7 +176,7 @@ and the new branch was indexed on top of them.
 The triggers do nothing unless the indexer turns them on for a transaction,
 which it does only for momentums near the node's frontier.
 
-Two more functions keep other writers safe: `lock_momentum_tip(expected_tip)`
+Two more functions keep other writers safe: `lock_momentum_tip(expected_height, expected_hash)`
 lets one process at a time write momentums, and `rollback_journaled_momentums()`
 is the first step of every repair.
 

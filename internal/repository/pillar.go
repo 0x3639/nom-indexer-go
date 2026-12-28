@@ -199,18 +199,23 @@ func (r *PillarRepository) GetSpawnTimestampByOwner(ctx context.Context, ownerAd
 	return timestamp, nil
 }
 
-// IsWithdrawAddress reports whether the given address is the withdraw
-// address of any current pillar OR appears as a historical withdraw address
-// in pillar_updates. Used by the reward classifier to distinguish a pillar's
-// own reward receipt from a delegator's.
-func (r *PillarRepository) IsWithdrawAddress(ctx context.Context, address string) (bool, error) {
+// isWithdrawAddress returns an SQL condition: is address the withdraw address of
+// some pillar, or was it one, before the momentum at height? pillar_updates has
+// that history. Pillars that exist since genesis have no entry for their original
+// address, so an address in pillars that no update ever set counts from the start.
+func isWithdrawAddress(address, height string) string {
+	return `(EXISTS (SELECT 1 FROM pillar_updates u
+			WHERE u.withdraw_address = ` + address + ` AND u.momentum_height < ` + height + `)
+		OR (EXISTS (SELECT 1 FROM pillars p WHERE p.withdraw_address = ` + address + `)
+			AND NOT EXISTS (SELECT 1 FROM pillar_updates u WHERE u.withdraw_address = ` + address + `)))`
+}
+
+// IsWithdrawAddress reports whether address was a pillar's withdraw address
+// before the momentum at height. The reward classifier uses it to tell a pillar's
+// own reward from a delegator's.
+func (r *PillarRepository) IsWithdrawAddress(ctx context.Context, address string, height uint64) (bool, error) {
 	var exists bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM pillars WHERE withdraw_address = $1
-			UNION
-			SELECT 1 FROM pillar_updates WHERE withdraw_address = $1
-		)`, address).Scan(&exists)
+	err := r.pool.QueryRow(ctx, `SELECT `+isWithdrawAddress("$1", "$2"), address, int64(height)).Scan(&exists)
 	return exists, err
 }
 

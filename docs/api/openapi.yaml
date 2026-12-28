@@ -929,7 +929,11 @@ paths:
         If you reconnect with `from_height`, momentums below that
         height are sent only if they are replaced after you connect.
         To also learn about replacements that happened while you were
-        disconnected, start 60 below the last height you saw.
+        disconnected, start 60 below the last height you saw, but not
+        below 1. (`from_height=0` turns the replay off.)
+
+        After a database repair, up to 60 recent momentums are sent
+        again unchanged.
 
         ## Close codes
 

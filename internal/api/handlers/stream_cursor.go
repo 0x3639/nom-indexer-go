@@ -6,84 +6,77 @@ import (
 	"github.com/0x3639/nom-indexer-go/internal/models"
 )
 
-// streamReorgWindow is how far below the highest height already sent a live
-// event may be and still be news. The indexer re-announces heights it
-// replaces after a chain reorganization, never deeper than its undo window
-// (60 momentums), so anything further back is an event the replay already
-// covered.
-const streamReorgWindow = 64
+// streamReorgWindow is the number of recent heights the indexer may announce
+// again, because a reorganization replaced them or a repair indexed them anew.
+// It is the size of the indexer's undo log. Anything older is a gap that a
+// backfill filled. Sending that would tell the client to discard everything it
+// has above.
+const streamReorgWindow = 60
 
-// streamCursor decides which live events a client still needs, by tracking the
-// chain the client holds: which momentum it was last told about at each recent
-// height, and which frames of that momentum it was sent.
+// streamCursor decides which live events a client still needs.
 //
 // The hub subscription opens before the replay scan, so the two overlap and
-// the overlap must not be sent twice. Height alone cannot tell that apart from
-// a reorganization, after which the indexer announces the same heights again
-// with different hashes. Nor can the set of hashes ever sent, because the chain
-// may return to a branch it left.
+// the overlap must not be sent twice. That is all the cursor suppresses: it
+// forgets the replay at the first live event it lets through. From then on
+// every event is news, even one for a momentum the client was sent before,
+// because the indexer only announces a momentum again after removing it.
 type streamCursor struct {
-	// floor hides events below the height the client asked to start from,
-	// unless they replace a momentum the client may already have. It is lifted
-	// by the first live frame: from then on a lower height can only be a
-	// replacement.
+	// floor is the height the client asked to start from.
 	floor uint64
-	top   uint64
-	held  map[uint64]heldMomentum
-}
-
-// heldMomentum is what the client knows of the momentum at one height. Frames
-// are identified by block hash; the momentum stream has one per momentum.
-type heldMomentum struct {
-	hash   string
-	frames map[string]struct{}
+	// top is the height of the last frame sent.
+	top  uint64
+	live bool
+	// replayed holds the frames sent by the replay, per height.
+	replayed map[uint64]map[string]struct{}
+	// below holds the hashes of the momentums just below the floor. The client
+	// is taken to have them, so events that replace them must get through.
+	below map[uint64]string
 }
 
 func newStreamCursor(floor uint64) *streamCursor {
-	return &streamCursor{floor: floor, held: make(map[uint64]heldMomentum)}
-}
-
-// skip reports whether a live event was already sent or was not asked for.
-func (c *streamCursor) skip(height uint64, momentumHash, frame string) bool {
-	if height+streamReorgWindow < c.top {
-		return true
+	return &streamCursor{
+		floor:    floor,
+		replayed: make(map[uint64]map[string]struct{}),
+		below:    make(map[uint64]string),
 	}
-	held, known := c.held[height]
-	if height < c.floor {
-		return !known || held.hash == momentumHash
-	}
-	_, sent := held.frames[frame]
-	return sent && held.hash == momentumHash
 }
 
-// assume records a momentum below the floor that the client is taken to have
-// from an earlier connection, so that only a different one is sent.
-func (c *streamCursor) assume(height uint64, momentumHash string) {
-	c.held[height] = heldMomentum{hash: momentumHash}
-}
-
-func (c *streamCursor) markReplayed(height uint64, momentumHash, frame string) {
-	for h, m := range c.held {
-		// A frame at this height replaces everything above it.
-		if h > height || h+streamReorgWindow < height {
-			delete(c.held, h)
-			continue
+// markReplayed records a frame sent by the replay, which goes up in height.
+// block identifies the frame within its momentum.
+func (c *streamCursor) markReplayed(height uint64, momentumHash, block string) {
+	if height > c.top {
+		c.top = height
+		for h := range c.replayed {
+			if h+streamReorgWindow <= height {
+				delete(c.replayed, h)
+			}
 		}
-		// The block moved here from another momentum.
-		delete(m.frames, frame)
 	}
-	c.top = height
-	held, known := c.held[height]
-	if !known || held.hash != momentumHash || held.frames == nil {
-		held = heldMomentum{hash: momentumHash, frames: make(map[string]struct{})}
-		c.held[height] = held
+	if c.replayed[height] == nil {
+		c.replayed[height] = make(map[string]struct{})
 	}
-	held.frames[frame] = struct{}{}
+	c.replayed[height][momentumHash+block] = struct{}{}
 }
 
-func (c *streamCursor) markLive(height uint64, momentumHash, frame string) {
-	c.floor = 0
-	c.markReplayed(height, momentumHash, frame)
+// accept reports whether to send a live event, and records it as sent if so.
+func (c *streamCursor) accept(height uint64, momentumHash, block string) bool {
+	if height+streamReorgWindow <= c.top {
+		return false
+	}
+	if !c.live {
+		if height < c.floor {
+			if held, known := c.below[height]; !known || held == momentumHash {
+				return false
+			}
+		} else if _, sent := c.replayed[height][momentumHash+block]; sent {
+			// The replay covers one announcement. A second one is news.
+			delete(c.replayed[height], momentumHash+block)
+			return false
+		}
+	}
+	c.live, c.top = true, height
+	c.replayed, c.below = nil, nil
+	return true
 }
 
 // streamMomentumsRepo is the slice of MomentumRepository both stream handlers
@@ -97,9 +90,9 @@ type streamMomentumsRepo interface {
 	ListByHeightRange(ctx context.Context, from, to uint64, limit int) ([]*models.Momentum, error)
 }
 
-// assumeBelowFloor tells the cursor which momentums the client is taken to have
-// below the height it asked to start from.
-func (c *streamCursor) assumeBelowFloor(ctx context.Context, repo streamMomentumsRepo) error {
+// loadBelowFloor reads the momentums the client is taken to have below the
+// height it asked to start from.
+func (c *streamCursor) loadBelowFloor(ctx context.Context, repo streamMomentumsRepo) error {
 	if c.floor <= 1 {
 		return nil
 	}
@@ -112,7 +105,7 @@ func (c *streamCursor) assumeBelowFloor(ctx context.Context, repo streamMomentum
 		return err
 	}
 	for _, m := range rows {
-		c.assume(m.Height, m.Hash)
+		c.below[m.Height] = m.Hash
 	}
 	return nil
 }
