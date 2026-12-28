@@ -141,6 +141,9 @@ func (c *scriptedChain) serve(method string, params []json.RawMessage) any {
 	defer c.mu.Unlock()
 	switch method {
 	case "ledger.getFrontierMomentum":
+		if len(c.momentums) == 0 {
+			return nil
+		}
 		return c.momentums[len(c.momentums)-1]
 	case "ledger.getMomentumsByHeight":
 		var from, count int
@@ -482,17 +485,29 @@ func TestIntegration_CatchUp_StopsWhenNodeAnswersDisagree(t *testing.T) {
 	})
 }
 
-// A node without any momentum yet is not on another branch.
-func TestIntegration_CatchUp_EmptyNodeAndDatabase(t *testing.T) {
-	chain := newScriptedChain()
-	chain.momentums = append(chain.momentums, &api.Momentum{Momentum: &nom.Momentum{}})
-	idx, node := newSyncIndexer(t, chain)
-	node.onCall = func(method string) {
-		if method != "ledger.getFrontierMomentum" {
-			t.Errorf("unexpected call of %s", method)
-		}
+// A node without any momentum yet is behind, not on another branch.
+func TestIntegration_CatchUp_EmptyNode(t *testing.T) {
+	zeroHeight := newScriptedChain()
+	zeroHeight.momentums = append(zeroHeight.momentums, &api.Momentum{Momentum: &nom.Momentum{}})
+	for name, empty := range map[string]*scriptedChain{"null": newScriptedChain(), "height 0": zeroHeight} {
+		t.Run(name, func(t *testing.T) {
+			idx, node := newSyncIndexer(t, empty)
+			onlyFrontier := func(method string) {
+				if method != "ledger.getFrontierMomentum" {
+					t.Errorf("unexpected call of %s", method)
+				}
+			}
+			node.onCall = onlyFrontier
+			mustCatchUp(t, idx, 0)
+
+			node.onCall = nil
+			node.set(baseChain(t))
+			mustCatchUp(t, idx, 3)
+			node.onCall = onlyFrontier
+			node.set(empty)
+			mustCatchUp(t, idx, 3)
+		})
 	}
-	mustCatchUp(t, idx, 0)
 }
 
 // A node on an unrelated chain must not cause a rollback.

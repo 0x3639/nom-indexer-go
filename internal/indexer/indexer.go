@@ -400,7 +400,9 @@ func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 			if err != nil {
 				return err
 			}
-			frontierHeight, frontierHash = m.Height, m.Hash.String()
+			if m.Momentum != nil { // nil: the node has no momentum yet, so it is at height 0
+				frontierHeight, frontierHash = m.Height, m.Hash.String()
+			}
 			return nil
 		}); err != nil {
 			return 0, fmt.Errorf("failed to get frontier momentum: %w", err)
