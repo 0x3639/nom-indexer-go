@@ -43,6 +43,12 @@ it stops with `undo log covers …`, the reorganization is deeper than the undo 
 reaches, and the database has to be
 [reindexed](backfill.md#reindexing).
 
+A repeated `node does not confirm a chain reorganization, waiting` or `chain
+reorganized again, waiting before following it` means that the node's answers
+contradict each other. Nothing is lost, and the indexer tries again with the next
+momentum or after 30 seconds. If it goes on, check whether `NODE_URL_WS` leads to
+several nodes or to a caching proxy, and point it at a single node.
+
 ## Per-momentum batch failure
 
 **Symptom:** Sync stops advancing; logs show

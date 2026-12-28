@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,7 +210,7 @@ func (c *scriptedChain) serve(method string, params []json.RawMessage) any {
 type switchableNode struct {
 	mu    sync.Mutex
 	chain *scriptedChain
-	// onCall, if set, runs before each request is answered.
+	// onCall, if set, runs before each request is answered, and may call set.
 	onCall func(method string)
 }
 
@@ -231,11 +232,14 @@ func newSyncIndexer(t *testing.T, chain *scriptedChain) (*Indexer, *switchableNo
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		node.mu.Lock()
-		current, onCall := node.chain, node.onCall
+		onCall := node.onCall
 		node.mu.Unlock()
 		if onCall != nil {
 			onCall(req.Method)
 		}
+		node.mu.Lock()
+		current := node.chain
+		node.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0", "id": req.ID, "result": current.serve(req.Method, req.Params),
@@ -406,6 +410,89 @@ func TestIntegration_Reorg_ToABranchOfTheSameHeight(t *testing.T) {
 	node.set(base)
 	mustCatchUp(t, idx, 7)
 	diffTables(t, dumpTables(t), want)
+}
+
+// One URL can lead to several nodes, or to a proxy with a stale answer. Neither
+// may undo valid momentums or keep catch-up busy without a pause.
+func TestIntegration_CatchUp_StopsWhenNodeAnswersDisagree(t *testing.T) {
+	base := baseChain(t)
+	addBranchActivity(t, base, 100)
+	ours, other := base.fork(5, 1000), base.fork(5, 2000)
+	addBranchActivity(t, ours, 7)
+	addBranchActivity(t, other, 9)
+	longer := other.fork(7, 3000)
+	longer.momentum()
+
+	for name, tc := range map[string]struct{ frontier, momentums *scriptedChain }{
+		"other branch of the same height, momentums from ours": {other, ours},
+		"other branch of the same height, momentums behind":    {other, base},
+		"longer branch, momentums behind":                      {longer, base},
+	} {
+		t.Run(name, func(t *testing.T) {
+			idx, node := newSyncIndexer(t, ours)
+			mustCatchUp(t, idx, 7)
+			before := dumpTables(t)
+			var calls atomic.Int32
+			node.onCall = func(method string) {
+				n := calls.Add(1)
+				node.set(tc.momentums)
+				// The longer branch is noticed by a momentum that does not build on the tip.
+				if method == "ledger.getFrontierMomentum" || (tc.frontier == longer && n == 2) {
+					node.set(tc.frontier)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if got, err := idx.catchUp(ctx); err != nil || got != 7 {
+				t.Fatalf("catchUp = %d, %v after %d calls; want 7", got, err, calls.Load())
+			}
+			if n := calls.Load(); n > 3 {
+				t.Errorf("%d calls, want at most 3", n)
+			}
+			diffTables(t, dumpTables(t), before)
+		})
+	}
+
+	t.Run("nodes taking turns", func(t *testing.T) {
+		idx, node := newSyncIndexer(t, ours)
+		mustCatchUp(t, idx, 7)
+		var frontiers atomic.Int32
+		node.onCall = func(method string) {
+			if method == "ledger.getFrontierMomentum" {
+				// Two answers from one node, then two from the other.
+				node.set([]*scriptedChain{other, other, ours, ours}[(frontiers.Add(1)-1)%4])
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if got, err := idx.catchUp(ctx); err != nil || got != 7 {
+			t.Fatalf("catchUp = %d, %v after %d frontiers; want 7", got, err, frontiers.Load())
+		}
+		if n := frontiers.Load(); n > 3 {
+			t.Errorf("asked for the frontier %d times, want at most 3", n)
+		}
+
+		// Once the nodes agree, the next pass ends up on their branch.
+		node.onCall = nil
+		node.set(longer)
+		mustCatchUp(t, idx, 8)
+		if n := queryInt(t, `SELECT COUNT(*) FROM momentums WHERE height = 8 AND hash = $1`, longer.momentums[7].Hash.String()); n != 1 {
+			t.Error("tip is not on the agreed branch")
+		}
+	})
+}
+
+// A node without any momentum yet is not on another branch.
+func TestIntegration_CatchUp_EmptyNodeAndDatabase(t *testing.T) {
+	chain := newScriptedChain()
+	chain.momentums = append(chain.momentums, &api.Momentum{Momentum: &nom.Momentum{}})
+	idx, node := newSyncIndexer(t, chain)
+	node.onCall = func(method string) {
+		if method != "ledger.getFrontierMomentum" {
+			t.Errorf("unexpected call of %s", method)
+		}
+	}
+	mustCatchUp(t, idx, 0)
 }
 
 // A node on an unrelated chain must not cause a rollback.

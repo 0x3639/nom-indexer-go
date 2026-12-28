@@ -358,7 +358,24 @@ const catchUpBatchSize = 100
 // Each momentum must build on the one indexed before it, and the last one must
 // be the node's frontier. If not, the chain reorganized, and the orphaned
 // momentums are rolled back first.
+//
+// It stops short of the frontier, for the next notification or poll to go on,
+// when the node's answers contradict each other or a second reorganization
+// shows up. Nodes on different branches behind one URL would otherwise keep it
+// rolling back and forth, or asking again, without a pause.
 func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
+	rolledBack := false
+	// switchBranch reports whether to go on, from a tip on the node's branch.
+	switchBranch := func(tip *models.Momentum) (bool, error) {
+		if rolledBack {
+			i.logger.Warn("chain reorganized again, waiting before following it", zap.Uint64("height", tip.Height))
+			return false, nil
+		}
+		var err error
+		rolledBack, err = i.rollbackReorg(ctx, tip)
+		return rolledBack, err
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -389,12 +406,15 @@ func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 			return 0, fmt.Errorf("failed to get frontier momentum: %w", err)
 		}
 
-		if tip.Height > frontierHeight || (tip.Height == frontierHeight && tip.Hash == frontierHash) {
-			return tip.Height, nil
-		}
-		if tip.Height == frontierHeight { // the node switched to a branch of the same length
-			if err := i.rollbackReorg(ctx, tip); err != nil {
+		if tip.Height >= frontierHeight {
+			if tip.Height > frontierHeight || tip.Height == 0 || tip.Hash == frontierHash {
+				return tip.Height, nil
+			}
+			// The node switched to a branch of the same length.
+			if ok, err := switchBranch(tip); err != nil {
 				return 0, err
+			} else if !ok {
+				return tip.Height, nil
 			}
 			continue
 		}
@@ -423,8 +443,10 @@ func (i *Indexer) catchUp(ctx context.Context) (uint64, error) {
 				return 0, fmt.Errorf("node returned momentum %d, expected %d", m.Height, tip.Height+1)
 			}
 			if tip.Height > 0 && m.PreviousHash.String() != tip.Hash {
-				if err := i.rollbackReorg(ctx, tip); err != nil {
+				if ok, err := switchBranch(tip); err != nil {
 					return 0, err
+				} else if !ok {
+					return tip.Height, nil
 				}
 				break // reload the tip and refetch from there
 			}

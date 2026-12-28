@@ -114,25 +114,38 @@ func (i *Indexer) queueNodeStateRefresh(ctx context.Context, batch *pgx.Batch, a
 	return nil
 }
 
-// rollbackReorg is called when the node's momentum at tip.Height+1 does not
-// build on the indexed tip. It finds the last momentum both sides agree on and
-// restores the database to that height, so catch-up can index the new branch.
+// rollbackReorg is called when the node seems to be on another branch than the
+// indexed tip. It finds the last momentum both sides agree on and restores the
+// database to that height, so catch-up can index the new branch.
+//
+// It reports false, leaving the database untouched, unless the node returns
+// another momentum at the tip's height. That call may be answered by another
+// node than the one before it, and one that is merely behind proves nothing.
 //
 // It fails, leaving the database untouched, when no common momentum exists
 // within undoWindow (wrong network, or a node on an unrelated fork) or when
 // the undo log does not reach back far enough.
-func (i *Indexer) rollbackReorg(ctx context.Context, tip *models.Momentum) error {
+func (i *Indexer) rollbackReorg(ctx context.Context, tip *models.Momentum) (bool, error) {
 	from := uint64(1)
 	if tip.Height > undoWindow {
 		from = tip.Height - undoWindow
 	}
 	nodeSide, err := i.client().LedgerApi.GetMomentumsByHeight(from, tip.Height-from+1)
 	if err != nil {
-		return fmt.Errorf("fetch node momentums for reorg at %d: %w", tip.Height, err)
+		return false, fmt.Errorf("fetch node momentums for reorg at %d: %w", tip.Height, err)
+	}
+	confirmed := false
+	for _, m := range nodeSide.List {
+		confirmed = confirmed || (m.Height == tip.Height && m.Hash.String() != tip.Hash)
+	}
+	if !confirmed {
+		i.logger.Warn("node does not confirm a chain reorganization, waiting",
+			zap.Uint64("height", tip.Height), zap.String("hash", tip.Hash))
+		return false, nil
 	}
 	indexed, err := i.repos.Momentum.ListByHeightRange(ctx, from, tip.Height, 0)
 	if err != nil {
-		return fmt.Errorf("load indexed momentums for reorg at %d: %w", tip.Height, err)
+		return false, fmt.Errorf("load indexed momentums for reorg at %d: %w", tip.Height, err)
 	}
 	indexedHash := make(map[uint64]string, len(indexed))
 	for _, m := range indexed {
@@ -146,26 +159,22 @@ func (i *Indexer) rollbackReorg(ctx context.Context, tip *models.Momentum) error
 		}
 	}
 	if ancestor == 0 {
-		return fmt.Errorf("node and database share no momentum in heights %d-%d: "+
+		return false, fmt.Errorf("node and database share no momentum in heights %d-%d: "+
 			"the node is on a different network or fork; refusing to index on top of it", from, tip.Height)
-	}
-	if ancestor == tip.Height {
-		// The node moved back onto the indexed branch between the two calls.
-		return nil
 	}
 
 	refresh := &pgx.Batch{}
 	if err = i.queueNodeStateRefresh(ctx, refresh, ancestor); err != nil {
-		return fmt.Errorf("refresh node state for reorg at %d: %w", tip.Height, err)
+		return false, fmt.Errorf("refresh node state for reorg at %d: %w", tip.Height, err)
 	}
 	removed, err := i.repos.Momentum.RollbackTo(ctx, ancestor, refresh)
 	if err != nil {
-		return fmt.Errorf("roll back reorg from %d to %d: %w", tip.Height, ancestor, err)
+		return false, fmt.Errorf("roll back reorg from %d to %d: %w", tip.Height, ancestor, err)
 	}
 	i.logger.Warn("chain reorganization: rolled back orphaned momentums",
 		zap.Uint64("common_ancestor", ancestor),
 		zap.Uint64("orphaned_tip", tip.Height),
 		zap.String("orphaned_hash", tip.Hash),
 		zap.Int64("momentums_removed", removed))
-	return nil
+	return true, nil
 }

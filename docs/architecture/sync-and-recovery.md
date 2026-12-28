@@ -28,12 +28,12 @@ for {
     if tip.Height > frontier.Height { return }           // the node is behind
     if tip.Height == frontier.Height {
         if tip.Hash == frontier.Hash { return }          // caught up
-        rollbackReorg(); continue
+        rollbackReorg() or return; continue
     }
 
     for _, m := range GetMomentumsByHeight(tip.Height+1, 100) {
         if m.Height != tip.Height+1 { return error }     // never skip a height
-        if m.PreviousHash != tip.Hash { rollbackReorg(); break }
+        if m.PreviousHash != tip.Hash { rollbackReorg() or return; break }
         processMomentum(m)                               // wrapped in withRetry
         tip = m
     }
@@ -63,13 +63,21 @@ as the stored tip but another hash. `rollbackReorg`
 ([`internal/indexer/reorg.go`](https://github.com/0x3639/nom-indexer-go/blob/main/internal/indexer/reorg.go))
 then:
 
-1. Compares the last 60 stored momentums (`undoWindow`) with the node's and
-   finds the newest one both have.
-2. Calls the SQL function `rollback_momentums(height)`, which restores every
+1. Fetches the node's last 60 momentums up to the stored tip (`undoWindow`). If
+   they do not include another momentum at the tip's height, nothing is rolled
+   back.
+2. Compares them with the stored ones and finds the newest one both have.
+3. Calls the SQL function `rollback_momentums(height)`, which restores every
    table the per-momentum transaction writes to its state at that height. In the
    same transaction it stores the affected balances and tokens as the node now
    reports them, because the old copies may include the abandoned branch.
-3. Returns to the catch-up, which indexes the new branch.
+4. Returns to the catch-up, which indexes the new branch.
+
+One pass of `catchUp` rolls back at most once. If the node does not confirm the
+reorganization in step 1, or another one shows up in the same pass, `catchUp`
+logs a warning and waits for the next momentum or poll. This keeps several nodes
+behind one URL, or a proxy with stale answers, from undoing valid momentums or
+keeping the indexer busy without a pause.
 
 The undo data is in [`momentum_undo`](../schema/momentum_undo.md). It is
 recorded only for momentums within 60 of the node's frontier, so a deep initial
