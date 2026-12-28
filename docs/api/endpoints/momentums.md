@@ -61,13 +61,23 @@ before switching to live streaming. The catch-up scan is capped at
 10,000 rows — beyond that, use the REST `/api/v1/momentums` endpoint
 for the historical gap and reconnect for live.
 
+### Chain reorganizations
+
+When the node switches to another branch, the replaced heights are sent
+again with their new hashes. A frame whose `height` is not above the
+last one you saw means: discard what you stored from that height up.
+
+Heights can go back by up to 60. When you reconnect, start 60 below the
+last height you saw, but not below 1. Otherwise you miss replacements
+from while you were disconnected.
+
 ### Close codes
 
 | Code | Meaning |
 |---|---|
 | `1000` | Normal: client disconnected or server shutdown. |
 | `1011` | Internal: replay or dispatch error. |
-| `4000` | `slow_consumer`: dispatch dropped frames. Reconnect with `from_height` of the last height you saw. |
+| `4000` | `slow_consumer`: dispatch dropped frames. Reconnect with `from_height` 60 below the last height you saw. |
 
 Auth failures during the HTTP upgrade come back as
 `401 application/problem+json`, not as a close code. Two more
@@ -95,7 +105,8 @@ wscat -c "ws://localhost:8080/api/v1/momentums/stream" \
 
 ```javascript
 // Browser
-const url = `ws://localhost:8080/api/v1/momentums/stream?token=${encodeURIComponent(jwt)}&from_height=${lastSeen}`;
+const fromHeight = Math.max(1, lastSeen - 60); // covers reorganizations
+const url = `ws://localhost:8080/api/v1/momentums/stream?token=${encodeURIComponent(jwt)}&from_height=${fromHeight}`;
 const ws = new WebSocket(url);
 ws.onmessage = (e) => {
   const momentum = JSON.parse(e.data);
@@ -103,7 +114,7 @@ ws.onmessage = (e) => {
 };
 ws.onclose = (e) => {
   if (e.code === 4000) {
-    // slow_consumer — reconnect with the last height we saw
+    // slow_consumer — reconnect with a new fromHeight
   }
 };
 ```

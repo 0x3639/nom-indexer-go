@@ -59,7 +59,7 @@ const (
 //   - 1008 policy violation: auth failed (handled at upgrade time as 401).
 //   - 1011 internal: dispatch failure or db error.
 //   - 4000 slow_consumer: dispatch dropped frames; client must reconnect
-//     with from_height of the last momentum it saw.
+//     with from_height streamReorgWindow below the last height it saw.
 //
 //nolint:contextcheck // WS connection lifecycle is detached from r.Context by design — see body comment
 func MomentumsStream(signer *auth.Signer, hub *stream.Hub[*dto.Momentum], repo streamMomentumsRepo) http.HandlerFunc {

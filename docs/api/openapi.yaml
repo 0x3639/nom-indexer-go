@@ -941,7 +941,7 @@ paths:
         |---|---|
         | 1000 | Normal: client disconnected or server shutdown. |
         | 1011 | Internal: replay or dispatch error. |
-        | 4000 | `slow_consumer`: the hub dropped frames; reconnect with `from_height` of the last height you saw. |
+        | 4000 | `slow_consumer`: the hub dropped frames, possibly including replacements; reconnect with `from_height` 60 below the last height you saw, as described above. |
 
         Auth failures during the HTTP upgrade come back as
         `401 application/problem+json`, not as a close code.
